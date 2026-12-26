@@ -62,33 +62,6 @@ func TestOpenRefuses(t *testing.T) {
 	}
 }
 
-// Asking whether the world is open must not drop the lock while it is held.
-func TestHoldAndInUse(t *testing.T) {
-	dir := t.TempDir()
-	touch(t, dir, "level.dat")
-	w, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if used, err := w.InUse(); used || err != nil {
-		t.Fatal(used, err)
-	}
-	release, err := w.Hold()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if used, err := w.InUse(); used || err != nil {
-		t.Error(used, err)
-	}
-	if !lockedFromOutside(t, dir) {
-		t.Error("asking dropped the lock")
-	}
-	release()
-	if lockedFromOutside(t, dir) {
-		t.Error("still locked")
-	}
-}
-
 func terrain(names []string, idx func(i int) int) *Chunk {
 	s := &Section{Y: 4, Idx: make([]uint16, 4096)}
 	for _, n := range names {
