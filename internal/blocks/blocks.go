@@ -12,7 +12,7 @@ import (
 
 // colors.txt holds the map colour of every block of Minecraft 26.4.1, as
 // reported by the game itself, plus our own colours for a few blocks that the
-// in-game map leaves out, such as glass and rails.
+// in-game map leaves out, such as glass and rails, and calmer greens.
 //
 //go:embed colors.txt
 var colorFile string
