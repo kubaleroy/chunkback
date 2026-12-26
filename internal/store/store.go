@@ -232,6 +232,7 @@ func (s *Store) reloadOnce() (changed bool, err error) {
 		}
 		packs[n] = p
 	}
+	dropOrphans(index)
 	for n, p := range s.packs {
 		if packs[n] == nil {
 			p.close()
@@ -239,6 +240,39 @@ func (s *Store) reloadOnce() (changed bool, err error) {
 	}
 	s.index, s.packs = index, packs
 	return true, nil
+}
+
+// dropOrphans forgets deltas without a base. They are garbage that was not
+// worth rewriting a pack for, and must not pass for stored data.
+func dropOrphans(index map[Hash]loc) {
+	whole := make(map[Hash]bool, len(index)) // known to end in a full blob, or not
+	var chain []Hash
+	for h := range index {
+		chain = chain[:0]
+		ok := false
+		for {
+			l, there := index[h]
+			if known, seen := whole[h]; seen || !there {
+				ok = known
+				break
+			}
+			chain = append(chain, h)
+			if l.kind == kindFull {
+				ok = true
+				break
+			}
+			whole[h] = false // a circle would end here
+			h = l.base
+		}
+		for _, c := range chain {
+			whole[c] = ok
+		}
+	}
+	for h, ok := range whole {
+		if !ok {
+			delete(index, h)
+		}
+	}
 }
 
 func (p *pack) close() {

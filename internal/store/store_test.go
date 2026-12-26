@@ -287,3 +287,42 @@ func TestReaderDuringGC(t *testing.T) {
 		}
 	}
 }
+
+// A blob nobody needed any more, whose base was cleaned up, does not count as
+// stored when it is needed again.
+func TestSameDataAfterGC(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "r")
+	Init(dir)
+	s := open(t, dir)
+	r := rand.New(rand.NewSource(6))
+	a, filler := make([]byte, 5000), make([]byte, 100000)
+	r.Read(a)
+	r.Read(filler)
+	put := func(b []byte, base Hash) Hash {
+		w := s.NewWriter()
+		h, err := w.Put(b, base)
+		if err == nil {
+			err = w.Commit()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	ha := put(a, Hash{})
+	b := edit(r, a)
+	w := s.NewWriter()
+	hb, _ := w.Put(b, ha)
+	hf, _ := w.Put(filler, Hash{})
+	w.Commit()
+	if _, err := s.GC(map[Hash]bool{hf: true}); err != nil {
+		t.Fatal(err)
+	}
+	if bad := s.Verify(nil); len(bad) > 0 {
+		t.Errorf("a clean-up left damage: %v", bad)
+	}
+	put(b, Hash{})
+	if got, err := s.Get(hb); err != nil || !bytes.Equal(got, b) {
+		t.Errorf("lost: %v", err)
+	}
+}

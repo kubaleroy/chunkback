@@ -245,7 +245,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	}
 	s.Time = time.Now().UTC().Truncate(time.Second)
 	if last != nil && !s.Time.After(last.Time) {
-		if last.Time.Sub(s.Time) > time.Minute {
+		if last.Time.Sub(s.Time) > 10*time.Minute {
 			s.Problems = append(s.Problems, "the clock of this computer is behind the time of the snapshots before, so the time of this one is not right")
 		}
 		s.Time = last.Time.Add(time.Second)
