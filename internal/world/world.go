@@ -327,8 +327,8 @@ func (w *World) Hold() (release func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	if st, err := os.Stat(w.Dir); err == nil && had != nil {
-		anvil.CopyOwner(p, st)
+	if had != nil {
+		anvil.OwnLikeParent(p)
 	}
 	if err := lockFile(f); err != nil {
 		f.Close()

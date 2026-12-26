@@ -4,4 +4,4 @@ package anvil
 
 import "os"
 
-func CopyOwner(string, os.FileInfo) {}
+func copyOwner(string, os.FileInfo) {}

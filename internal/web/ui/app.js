@@ -45,7 +45,7 @@ const guard = f => (...a) => Promise.resolve().then(() => f(...a)).catch(e => to
 
 function dialog(...kids) {
   const d = $("dialog");
-  d.replaceChildren(...kids);
+  d.replaceChildren(...kids.flat().filter(Boolean));
   if (!d.open) d.showModal();
   return d;
 }
@@ -73,7 +73,7 @@ const view = { x: 0, z: 0, s: 1 };
 let W = 0, H = 0, dpr = 1, dirty = false;
 const redraw = () => { if (!dirty) { dirty = true; requestAnimationFrame(paint); } };
 const side = () => innerWidth > 760 ? 340 : 0;
-const foot = () => $("time").offsetHeight + (innerWidth > 760 ? 0 : 70);
+const foot = () => $("time").offsetHeight + (innerWidth > 760 ? 0 : $("panel").classList.contains("shut") ? 70 : $("panel").offsetHeight);
 const toWorld = (px, py) => [view.x + (px - (W + side()) / 2) / view.s, view.z + (py - (H - foot()) / 2) / view.s];
 const toScreen = (x, z) => [(W + side()) / 2 + (x - view.x) * view.s, (H - foot()) / 2 + (z - view.z) * view.s];
 
@@ -133,7 +133,7 @@ function paint() {
   }
   pump();
   if (tiles.size > 700) for (const [k, t] of tiles) if (tick - t.used > 60) tiles.delete(k);
-  if (S.tab === "changes") for (const s of S.sites) if (s.dim === S.dim) site(s);
+  if (S.tab === "changes") for (const s of S.sites) if (s.dim === S.dim && (S.small || !small(s))) site(s);
   if (S.tab === "players") players(snap);
   if (S.area && S.area.dim === S.dim) {
     const a = S.area, [x, y] = toScreen(a.x1, a.z1), [x2, y2] = toScreen(a.x2 + 1, a.z2 + 1);
@@ -148,6 +148,7 @@ function label(t, x, y, color = "#e6e2d8") {
   g.fillStyle = "#14191be6"; g.fillRect(x - w / 2, y - 12, w, 24);
   g.fillStyle = color; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(t, x, y);
 }
+const small = s => count(s.placed) + count(s.removed) < 16;
 const count = m => Object.values(m ?? {}).reduce((a, b) => a + b, 0);
 function site(s) {
   let [x, y] = toScreen(s.min[0], s.min[2]), [x2, y2] = toScreen(s.max[0] + 1, s.max[2] + 1);
@@ -185,7 +186,7 @@ function zoom(f, px = (W + side()) / 2, py = (H - foot()) / 2) {
 }
 function look(x1, z1, x2, z2, max = 4) {
   view.x = (x1 + x2) / 2; view.z = (z1 + z2) / 2;
-  view.s = Math.max(1 / 64, Math.min(max, (W - side()) * .8 / (x2 - x1 + 1), (H - foot() - 60) * .8 / (z2 - z1 + 1)));
+  view.s = Math.max(1 / 64, Math.min(max, (W - side()) * .9 / (x2 - x1 + 1), (H - foot() - 60) * .9 / (z2 - z1 + 1)));
   redraw();
 }
 function fit() {
@@ -228,7 +229,7 @@ map.addEventListener("pointermove", e => {
 const lift = e => {
   fingers.delete(e.pointerId);
   map.classList.remove("drag");
-  if (gesture && !fingers.size) { gesture = null; pick(false); tab("area"); }
+  if (gesture && !fingers.size) { gesture = null; pick(false); tab("area"); if (innerWidth <= 760) { const a = S.area; look(a.x1, a.z1, a.x2, a.z2, view.s); } }
 };
 map.addEventListener("pointerup", lift);
 map.addEventListener("pointercancel", lift);
@@ -242,7 +243,8 @@ function pick(on) {
   $("select").setAttribute("aria-pressed", on);
   map.classList.toggle("pick", on);
 }
-$("select").onclick = () => pick(!S.picking);
+const choose = on => { pick(on); if (on && innerWidth <= 760) { $("panel").classList.add("shut"); redraw(); } };
+$("select").onclick = () => choose(!S.picking);
 $("zoom-in").onclick = () => zoom(1.6);
 $("zoom-out").onclick = () => zoom(1 / 1.6);
 $("fit").onclick = fit;
@@ -362,7 +364,7 @@ $("tabs").addEventListener("keydown", e => {
   const l = [...$("tabs").children], i = l.indexOf(document.activeElement), d = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
   if (d) { const b = l[(i + d + 3) % 3]; b.focus(); b.click(); }
 });
-$("grip").onclick = () => $("panel").classList.toggle("shut");
+$("grip").onclick = () => { $("panel").classList.toggle("shut"); redraw(); };
 function dimButtons() {
   const have = Object.keys(S.dims[cur()?.id] ?? {});
   const order = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"];
@@ -410,7 +412,8 @@ async function showChanges(fresh) {
   peek.onpointerup = peek.onpointercancel = () => set(false);
   peek.onkeydown = e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); set(true); } };
   peek.onkeyup = peek.onblur = () => set(false);
-  const cards = sites.slice(0, 200).map(t => {
+  const big = sites.filter(t => !small(t)), rest = sites.filter(small);
+  const cards = l => l.slice(0, 200).map(t => {
     const p = count(t.placed), r = count(t.removed);
     const card = el("button", { class: "card", onclick: () => {
       setDim(t.dim, false);
@@ -427,9 +430,11 @@ async function showChanges(fresh) {
       t.players ? el("span", { class: "what" }, `Seen nearby: ${t.players.join(", ")}`) : null);
     return card;
   });
+  const more = rest.length ? el("details", { open: !!S.small, ontoggle: e => { S.small = e.target.open; redraw(); } },
+    el("summary", {}, `${rest.length} smaller ${rest.length === 1 ? "change" : "changes"}, fewer than 16 blocks`), ...cards(rest)) : null;
   $("changes").replaceChildren(...head.filter(Boolean),
-    el("h2", {}, sites.length ? `${sites.length} ${sites.length === 1 ? "place" : "places"} changed since ${day.format(new Date(from.time))}` : `Nothing was built since ${day.format(new Date(from.time))}`),
-    ...(sites.length ? [el("div", { class: "row" }, peek)] : [el("p", {}, "Plants, liquids and other things that change by themselves are left out.")]), ...cards);
+    el("h2", {}, sites.length ? `${big.length || "No bigger"} ${big.length === 1 ? "place" : "places"} changed since ${day.format(new Date(from.time))}` : `Nothing was built since ${day.format(new Date(from.time))}`),
+    ...(sites.length ? [el("div", { class: "row" }, peek)] : [el("p", {}, "Plants, liquids and other things that change by themselves are left out.")]), ...cards(big), ...(more ? [more] : []));
 }
 function bar(p, r) {
   const b = el("span", { class: "bar" }, el("i"), el("i"));
@@ -441,7 +446,7 @@ async function showArea(fresh) {
   const a = S.area, box = $("area"), s = cur();
   if (!a) {
     box.replaceChildren(el("h2", {}, "Look at one place"), el("p", {}, "Select an area on the map to see when it changed, watch it grow, or bring it back."),
-      el("button", { class: "go", onclick: () => { pick(true); if (innerWidth <= 760) $("panel").classList.add("shut"); } }, "Select area"));
+      el("button", { class: "go", onclick: () => choose(true) }, "Select area"));
     return;
   }
   const input = k => {
@@ -473,7 +478,7 @@ async function showArea(fresh) {
     el("ul", { class: "moments" }, hist.reverse().slice(0, 300).map(e => {
       const i = byId.get(e.id);
       return i == null ? null : el("li", {}, el("button", { class: i === S.at ? "on" : "", onclick: () => go(i) },
-        el("span", {}, day.format(new Date(S.snaps[i].time))), el("span", { class: "num" }, tally(e.placed, e.removed))));
+        el("span", {}, day.format(new Date(S.snaps[i].time)), S.snaps[i].label && el("small", {}, S.snaps[i].label)), el("span", { class: "num" }, tally(e.placed, e.removed))));
     })));
 }
 function timelapse(q) {
@@ -518,12 +523,13 @@ async function work(body, path) {
   const r = j.result;
   if (!r) return closeDialog();
   go(S.snaps.length - 1);
+  const before = S.snaps.findLast(s => s.reason === "before-restore");
   const did = r.blocks || r.entities ? `${fmt(r.blocks ?? 0)} blocks in ${fmt(r.chunks)} chunks were put back.` : r.chunks ? `${fmt(r.chunks)} chunks were put back.` : null;
   dialog(el("h2", {}, "Restored"), did && el("p", {}, did),
     r.differ ? el("p", {}, `${fmt(r.differ)} blocks still differ. Something may have changed them again meanwhile.`) : null,
     (r.notes ?? []).map(n => el("p", {}, n)),
-    el("p", {}, "To undo, go to the snapshot labelled “Before restoring” and restore from there."),
-    el("div", { class: "row" }, el("button", { class: "go", onclick: closeDialog }, "Done")));
+    before && el("p", {}, `The state from before is kept as the snapshot of ${day.format(new Date(before.time))}.`),
+    el("div", { class: "row" }, before && el("button", { onclick: guard(() => work({ ...body, snapshot: before.id }, path)) }, "Undo"), el("button", { class: "go", onclick: closeDialog }, "Done")));
 }
 
 async function showPlayers(fresh) {

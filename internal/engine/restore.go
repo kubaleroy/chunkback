@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -188,6 +189,9 @@ func (e *Engine) RestoreArea(src *Snapshot, a Area) (*Result, error) {
 			todo = append(todo, k)
 		}
 	}
+	if err := e.mustBeClosed(); err != nil { // a server whose lock cannot be seen may have started meanwhile
+		return nil, err
+	}
 	for _, k := range todo {
 		n, notes, err := e.rewrite(k.path, k.cur, func(i int) (bool, Hash, *Slots) {
 			if !take[[2]int{k.rx*32 + i&31, k.rz*32 + i>>5}] {
@@ -231,6 +235,9 @@ func saved(path string, cur *Slots) error {
 
 // hold keeps servers from starting on the world until release is called.
 func (e *Engine) hold() (release func(), err error) {
+	if err := e.mustBeClosed(); err != nil {
+		return nil, err
+	}
 	w, err := world.Open(e.Opt.World)
 	if err != nil {
 		return nil, err
@@ -238,12 +245,28 @@ func (e *Engine) hold() (release func(), err error) {
 	return w.Hold()
 }
 
+// Running reports whether a server has the world open. The lock on the world
+// cannot always be seen (network folders, Docker Desktop, separate machines),
+// so a server that answers on RCON counts as well.
+func (e *Engine) Running(w *world.World) (bool, error) {
+	used, err := w.InUse()
+	if used || err != nil || e.Opt.RCON == "" {
+		return used, err
+	}
+	c, err := e.Server()
+	if err == nil {
+		c.Close()
+	}
+	var ne *net.OpError // anything but a failure to connect means somebody is there
+	return !errors.As(err, &ne) || ne.Op != "dial", nil
+}
+
 func (e *Engine) mustBeClosed() error {
 	w, err := world.Open(e.Opt.World)
 	if err != nil {
 		return err
 	}
-	used, err := w.InUse()
+	used, err := e.Running(w)
 	if err != nil {
 		return err
 	}
@@ -495,10 +518,10 @@ func (e *Engine) RestoreWorld(src *Snapshot) (*Result, string, error) {
 	}
 	if runtime.GOOS == "windows" { // which cannot rename a folder with an open file in it
 		release()
-		if err := e.mustBeClosed(); err != nil {
-			clean()
-			return nil, "", err
-		}
+	}
+	if err := e.mustBeClosed(); err != nil { // a server whose lock cannot be seen may have started meanwhile
+		clean()
+		return nil, "", err
 	}
 	var swapped []string
 	undo := func(err error) (*Result, string, error) {
@@ -597,11 +620,16 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 	}
 	defer done()
 	res := &Result{Before: pre.ID}
-	release, err := w.Hold()
-	if err == nil {
-		defer release()
-	} else if !errors.Is(err, world.ErrInUse) {
+	used, err := e.Running(w)
+	if err != nil {
 		return nil, err
+	}
+	if !used {
+		release, err := w.Hold()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	} else {
 		res.Live = true
 		c, err := e.Server()

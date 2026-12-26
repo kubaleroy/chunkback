@@ -327,7 +327,7 @@ func (p *placer) place(dim string, file []byte, at [3]int) error {
 	base := filepath.Join(p.world, "generated", "chunkback")
 	for _, f := range []string{"structures", "structure"} { // the folder's name depends on the version
 		dir := filepath.Join(base, f)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := anvil.MkdirAll(dir); err != nil {
 			return err
 		}
 		if err := anvil.WriteFileAtomic(filepath.Join(dir, name+".nbt"), file, 0o644); err != nil {

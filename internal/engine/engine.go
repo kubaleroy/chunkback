@@ -190,7 +190,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	used, err := w.InUse()
+	used, err := e.Running(w)
 	if err != nil {
 		e.Opt.Logf("cannot tell whether a server is running: %v", err)
 		used = true

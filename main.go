@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -34,7 +35,8 @@ Usage: chunkback [-c chunkback.toml] <command>
   init <world> [repo]             set up a repository and write chunkback.toml
   run                             take snapshots on schedule and serve the map
   snapshot [-m label] [-pin]      take a snapshot now
-  list                            list snapshots
+           [-full]                read every chunk, not only those marked as changed
+  list [-v]                       list snapshots, with -v also the problems they met
   changes [from] [to]             what was built between two moments (default: the last day)
 
   restore area <when> <dimension> <x1> <z1> <x2> <z2> [-y low:high]
@@ -51,11 +53,30 @@ Usage: chunkback [-c chunkback.toml] <command>
 <when> is a snapshot id, "latest", an age such as 3h or 2d, or a time such as "2026-12-24 18:00".
 `
 
+const restoreUsage = `usage: chunkback restore area <when> <dimension> <x1> <z1> <x2> <z2> [-y low:high]
+       chunkback restore player <when> <name> [-everything]
+       chunkback restore world <when>`
+
 type app struct {
 	cfg    *config.Config
 	eng    *engine.Engine
 	st     *store.Store
 	policy engine.Policy
+}
+
+// parse reads flags and leaves reporting mistakes to main.
+func parse(fs *flag.FlagSet, args []string) error {
+	fs.SetOutput(io.Discard)
+	err := fs.Parse(args)
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		fmt.Fprint(os.Stderr, usage)
+	case err != nil:
+		return fmt.Errorf("%w; see chunkback help", err)
+	case fs.NArg() > 0 && fs.Name() != "chunkback":
+		return fmt.Errorf("%s: unexpected %q; see chunkback help", fs.Name(), fs.Arg(0))
+	}
+	return err
 }
 
 func main() {
@@ -74,14 +95,13 @@ func main() {
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("chunkback", flag.ContinueOnError)
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	conf := fs.String("c", os.Getenv("CHUNKBACK_CONFIG"), "config file")
-	if err := fs.Parse(args); err != nil {
+	if err := parse(fs, args); err != nil {
 		return err
 	}
 	args = fs.Args()
 	if len(args) == 0 {
-		fs.Usage()
+		fmt.Fprint(os.Stderr, usage)
 		return flag.ErrHelp
 	}
 	cmd, args := args[0], args[1:]
@@ -91,7 +111,7 @@ func run(args []string) error {
 		return nil
 	case "version":
 		v := version
-		if b, ok := debug.ReadBuildInfo(); ok && v == "dev" && b.Main.Version != "" {
+		if b, ok := debug.ReadBuildInfo(); ok && v == "dev" && b.Main.Version != "" && b.Main.Version != "(devel)" {
 			v = b.Main.Version
 		}
 		fmt.Println("chunkback", v)
@@ -235,7 +255,7 @@ func snapshot(a *app, args []string) error {
 	label := fs.String("m", "", "label")
 	pinned := fs.Bool("pin", false, "never remove it automatically")
 	full := fs.Bool("full", false, "read every chunk, even those the region header says did not change")
-	if err := fs.Parse(args); err != nil {
+	if err := parse(fs, args); err != nil {
 		return err
 	}
 	s, err := a.eng.Snapshot(engine.SnapshotOptions{Reason: "manual", Label: *label, Pinned: *pinned, Full: *full})
@@ -258,7 +278,12 @@ func size(n int64) string {
 	return fmt.Sprintf("%.1f GB", float64(n)/1e9)
 }
 
-func list(a *app, _ []string) error {
+func list(a *app, args []string) error {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	verbose := fs.Bool("v", false, "show problems")
+	if err := parse(fs, args); err != nil {
+		return err
+	}
 	all, err := a.eng.List()
 	if err != nil {
 		return err
@@ -278,6 +303,13 @@ func list(a *app, _ []string) error {
 	w.Flush()
 	st := a.st.Stats()
 	fmt.Printf("%d snapshots, %s on disk\n", len(all), size(st.Bytes))
+	if *verbose {
+		for _, s := range all {
+			for _, p := range s.Problems {
+				fmt.Printf("%s  ! %s\n", s.ID, p)
+			}
+		}
+	}
 	return nil
 }
 
@@ -363,10 +395,10 @@ func restore(a *app, args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	y := fs.String("y", "", "height range, low:high")
 	everything := fs.Bool("everything", false, "also position, health and ender chest")
-	if err := fs.Parse(flags); err != nil {
+	if err := parse(fs, flags); err != nil {
 		return err
 	}
-	bad := errors.New("usage: see chunkback help")
+	bad := errors.New(restoreUsage)
 	if len(args) < 2 {
 		return bad
 	}
@@ -388,7 +420,7 @@ func restore(a *app, args []string) error {
 		ar := engine.Area{Dim: args[2]}
 		for i, d := range []*int{&ar.X1, &ar.Z1, &ar.X2, &ar.Z2} {
 			if *d, err = strconv.Atoi(args[3+i]); err != nil {
-				return err
+				return fmt.Errorf("%q is not a whole block coordinate", args[3+i])
 			}
 		}
 		if *y != "" {
@@ -450,7 +482,7 @@ func export(a *app, args []string) error {
 func repair(a *app, args []string) error {
 	fs := flag.NewFlagSet("repair", flag.ContinueOnError)
 	dry := fs.Bool("n", false, "only report")
-	if err := fs.Parse(args); err != nil {
+	if err := parse(fs, args); err != nil {
 		return err
 	}
 	bad, res, err := a.eng.Repair(*dry)
@@ -490,20 +522,32 @@ func pin(a *app, args []string) error {
 		l := strings.Join(args[1:], " ")
 		label = &l
 	}
-	return a.eng.SetPinned(s.ID, true, label)
+	if err := a.eng.SetPinned(s.ID, true, label); err != nil {
+		return err
+	}
+	fmt.Printf("Snapshot %s will be kept until you unpin it.\n", s.ID)
+	return nil
 }
 
 func unpin(a *app, args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: chunkback unpin <id>")
 	}
-	return a.eng.SetPinned(args[0], false, nil)
+	s, err := a.eng.Find(args[0])
+	if err != nil {
+		return err
+	}
+	if err := a.eng.SetPinned(s.ID, false, nil); err != nil {
+		return err
+	}
+	fmt.Printf("Snapshot %s can be removed again when it gets old.\n", s.ID)
+	return nil
 }
 
 func prune(a *app, args []string) error {
 	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
 	dry := fs.Bool("n", false, "only show what would be removed")
-	if err := fs.Parse(args); err != nil {
+	if err := parse(fs, args); err != nil {
 		return err
 	}
 	all, err := a.eng.List()
@@ -532,8 +576,14 @@ func verify(a *app, _ []string) error {
 		return err
 	}
 	defer unlock()
-	broken, err := a.eng.Verify(func(done, total int) { fmt.Fprintf(os.Stderr, "\r%d of %d", done, total) })
-	fmt.Fprint(os.Stderr, "\r")
+	var progress func(done, total int)
+	if st, err := os.Stderr.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+		progress = func(done, total int) { fmt.Fprintf(os.Stderr, "\r%d of %d", done, total) }
+	}
+	broken, err := a.eng.Verify(progress)
+	if progress != nil {
+		fmt.Fprintf(os.Stderr, "\r%30s\r", "")
+	}
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,40 @@
+# A Minecraft server with Chunkback next to it.
+# Before the first start: mkdir -p data backups, and put RCON_PASSWORD=... in .env
+services:
+  mc:
+    image: itzg/minecraft-server
+    environment:
+      EULA: "TRUE"
+      RCON_PASSWORD: ${RCON_PASSWORD:?write RCON_PASSWORD=something-long into .env}
+    ports:
+      - "25565:25565" # RCON (25575) is not published; only containers in this file reach it
+    volumes:
+      - ./data:/data
+    stop_grace_period: 1m
+    restart: unless-stopped
+
+  chunkback:
+    build: .
+    # The user that owns ./data. itzg/minecraft-server uses 1000 unless you set UID and GID.
+    user: "1000:1000"
+    depends_on:
+      mc:
+        condition: service_healthy
+    environment:
+      TZ: Etc/UTC # your time zone, for example Europe/Prague
+      CHUNKBACK_WORLD: /data/world
+      CHUNKBACK_RCON_ADDRESS: mc:25575
+      CHUNKBACK_RCON_PASSWORD: ${RCON_PASSWORD}
+      CHUNKBACK_EVERY: 10m
+      # To restore from the map, set both of these.
+      # CHUNKBACK_PASSWORD: ${MAP_PASSWORD:?write MAP_PASSWORD=something-long into .env}
+      # CHUNKBACK_ALLOW_RESTORE: "true"
+    ports:
+      - "127.0.0.1:8427:8427"
+    volumes:
+      # The same folder as the server, not a copy and not only the world: a
+      # restore renames the world folder, and the lock on the world has to be seen.
+      - ./data:/data
+      - ./backups:/repo
+    stop_grace_period: 1m
+    restart: unless-stopped

@@ -286,24 +286,33 @@ func Write(path string, chunks *[Slots]*Entry) error {
 	return WriteFileAtomic(path, append(head[:], body.Bytes()...), 0o644)
 }
 
-// MkdirAll is os.MkdirAll, but new folders get the owner of the one they are in.
+// MkdirAll makes a folder. Like its files, it belongs to the owner of the
+// folder it is in.
 func MkdirAll(dir string) error {
 	if st, err := os.Stat(dir); err == nil && st.IsDir() {
 		return nil
 	}
-	up := filepath.Dir(dir)
-	if up != dir {
-		if err := MkdirAll(up); err != nil {
+	parent := filepath.Dir(dir)
+	if parent != dir {
+		if err := MkdirAll(parent); err != nil {
 			return err
 		}
 	}
 	if err := os.Mkdir(dir, 0o755); err != nil {
+		if st, e2 := os.Stat(dir); e2 == nil && st.IsDir() {
+			return nil // somebody else was faster
+		}
 		return err
 	}
-	if st, err := os.Stat(up); err == nil {
-		CopyOwner(dir, st)
-	}
+	OwnLikeParent(dir)
 	return nil
+}
+
+// OwnLikeParent gives a new file or folder the owner of the folder it is in.
+func OwnLikeParent(path string) {
+	if st, err := os.Stat(filepath.Dir(path)); err == nil {
+		copyOwner(path, st)
+	}
 }
 
 // WriteFileAtomic writes to a temporary file, syncs it and renames it. When it
@@ -336,7 +345,7 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 		ref, _ = os.Stat(filepath.Dir(path))
 	}
 	if ref != nil {
-		CopyOwner(tmp, ref)
+		copyOwner(tmp, ref)
 	}
 	return os.Rename(tmp, path)
 }
