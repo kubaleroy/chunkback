@@ -13,6 +13,7 @@ import (
 
 	"github.com/kubaleroy/chunkback/internal/anvil"
 	"github.com/kubaleroy/chunkback/internal/nbt"
+	"github.com/kubaleroy/chunkback/internal/rcon"
 	"github.com/kubaleroy/chunkback/internal/world"
 )
 
@@ -192,12 +193,27 @@ func (e *Engine) RestoreArea(src *Snapshot, a Area) (*Result, error) {
 	return res, nil
 }
 
+// Running reports whether a server has the world open. The lock on the world
+// cannot always be seen (network folders, Docker Desktop, separate machines),
+// so a server that answers on RCON counts as well.
+func (e *Engine) Running(w *world.World) (bool, error) {
+	used, err := w.InUse()
+	if used || err != nil || e.Opt.RCON == "" {
+		return used, err
+	}
+	c, err := e.Server()
+	if err == nil {
+		c.Close()
+	}
+	return err == nil || errors.Is(err, rcon.ErrPassword), nil
+}
+
 func (e *Engine) mustBeClosed() error {
 	w, err := world.Open(e.Opt.World)
 	if err != nil {
 		return err
 	}
-	used, err := w.InUse()
+	used, err := e.Running(w)
 	if err != nil {
 		return err
 	}
@@ -521,7 +537,7 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 	}
 	defer done()
 	res := &Result{Before: pre.ID}
-	used, err := w.InUse()
+	used, err := e.Running(w)
 	if err != nil {
 		return nil, err
 	}
