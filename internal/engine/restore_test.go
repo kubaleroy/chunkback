@@ -16,6 +16,7 @@ import (
 	"github.com/kubaleroy/chunkback/internal/anvil"
 	"github.com/kubaleroy/chunkback/internal/nbt"
 	"github.com/kubaleroy/chunkback/internal/store"
+	"github.com/kubaleroy/chunkback/internal/world"
 )
 
 // A small world without a game: one section of one block in every chunk.
@@ -391,5 +392,28 @@ func TestLiveUnknownDimension(t *testing.T) {
 	f.e.Opt.RCON = console(t, func(string) (string, bool) { return "ok", true })
 	if res, err := f.e.RestoreLive(good, Area{Dim: "overwrold", X2: 31, Z2: 31}); err == nil {
 		t.Errorf("a dimension that does not exist is fine: %v", res.Notes)
+	}
+}
+
+// Before 1.21.5, a bed across a chunk border only goes in as one piece, and
+// a container that goes away drops its contents unless it is given new ones.
+func TestLiveOldServers(t *testing.T) {
+	bed := func(x int) cell { return cell{pos: [3]int{x, 64, 5}, raw: "minecraft:red_bed"} }
+	got := acrossBorders([]job{{x: 0, cs: []cell{bed(3), bed(15)}}, {x: 1, cs: []cell{bed(16), bed(17)}}})
+	if len(got) != 1 || len(got[0].cs) != 2 || got[0].cs[0].pos[0] != 15 || got[0].cs[1].pos[0] != 16 {
+		t.Errorf("%+v", got)
+	}
+	chunk := func(block string, be ...nbt.Compound) *world.Chunk {
+		return &world.Chunk{BlockEntities: be, Sections: []*world.Section{{Y: 4, Palette: []world.State{{Name: block, Raw: block}}}}}
+	}
+	chest := nbt.Compound{"id": "minecraft:chest", "x": int32(1), "y": int32(64), "z": int32(1), "Items": "gold"}
+	cs, _, _, _ := cells(chunk("minecraft:chest", chest), chunk("minecraft:stone"), Area{X2: 15, Z2: 15, Y1: 64, Y2: 64})
+	for _, c := range cs {
+		if want := c.pos == [3]int{1, 64, 1}; want != (c.be != nil) {
+			t.Errorf("%v: %v", c.pos, c.be)
+		}
+	}
+	if len(cs) != 256 {
+		t.Error(len(cs))
 	}
 }

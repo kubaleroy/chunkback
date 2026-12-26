@@ -159,7 +159,11 @@ func cells(have, want *world.Chunk, a Area) (out []cell, wet [][3]int, liquid bo
 				differ++
 			}
 			liquid = liquid || soaked || flows(was) || flows(name)
-			out = append(out, cell{p, raw, wb[p]})
+			be := wb[p]
+			if be == nil && hb[p] != nil {
+				be = nbt.Compound{} // has the game empty the container first, instead of dropping what is in it
+			}
+			out = append(out, cell{p, raw, be})
 		}
 	}
 	return out, wet, liquid, differ
@@ -476,13 +480,16 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 		// The game also waterlogs blocks from a source next to them, which may be
 		// in another chunk. If that happened, take the water around them away
 		// while they go in.
-		var around []job
+		var around, across []job
 		if pass > 1 {
+			if !p.strict {
+				across = acrossBorders(jobs)
+			}
 			if around, err = e.waterAround(last, a.Dim, jobs); err != nil {
 				return res, err
 			}
 		}
-		for _, j := range slices.Concat(drain(jobs, around), jobs, around) {
+		for _, j := range slices.Concat(drain(jobs, around), jobs, across, around) {
 			if err := e.placeJob(p, a.Dim, j, held); err != nil {
 				return res, fmt.Errorf("stopped after %d chunks: %w. Restore snapshot %s to undo", len(touched), err, pre.ID)
 			}
@@ -534,12 +541,38 @@ type job struct {
 	extra  bool
 }
 
+// acrossBorders puts neighbouring blocks of two chunks into one structure.
+// Before 1.21.5, half a bed cannot be placed while the other half is missing.
+func acrossBorders(jobs []job) (out []job) {
+	all := map[[3]int]cell{}
+	for _, j := range jobs {
+		for _, c := range j.cs {
+			all[c.pos] = c
+		}
+	}
+	for _, j := range jobs {
+		for _, d := range [][2]int{{1, 0}, {0, 1}} {
+			n := job{x: j.x, z: j.z, want: j.want, extra: true}
+			for _, c := range j.cs {
+				q := [3]int{c.pos[0] + d[0], c.pos[1], c.pos[2] + d[1]}
+				if o, ok := all[q]; ok && (q[0]>>4 != j.x || q[2]>>4 != j.z) {
+					n.cs = append(n.cs, c, o)
+				}
+			}
+			if len(n.cs) > 0 {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
 // drain replaces everything that must not stay wet, and the water around it, by air.
 func drain(jobs, around []job) (out []job) {
 	for _, j := range jobs {
 		d := job{x: j.x, z: j.z, want: j.want, extra: true}
 		for _, p := range j.wet {
-			d.cs = append(d.cs, cell{pos: p, raw: airFor(j.want)})
+			d.cs = append(d.cs, cell{p, airFor(j.want), nbt.Compound{}})
 		}
 		if len(d.cs) > 0 {
 			out = append(out, d)
@@ -548,7 +581,7 @@ func drain(jobs, around []job) (out []job) {
 	for _, j := range around {
 		d := job{x: j.x, z: j.z, want: j.want, extra: true}
 		for _, c := range j.cs {
-			d.cs = append(d.cs, cell{pos: c.pos, raw: airFor(j.want)})
+			d.cs = append(d.cs, cell{c.pos, airFor(j.want), nbt.Compound{}})
 		}
 		out = append(out, d)
 	}

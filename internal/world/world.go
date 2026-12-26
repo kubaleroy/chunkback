@@ -293,7 +293,17 @@ func (w *World) inUse() (bool, error) {
 	if _, err := os.Stat(p); os.IsNotExist(err) || held[p] {
 		return false, nil
 	}
-	return lockedByOther(p)
+	if used, err := lockedByOther(p); used || err != nil {
+		return used, err
+	}
+	// From 1.16 on, the file has a snowman in it and is locked. Before that it
+	// has a time stamp, and nothing shows whether the server still runs.
+	if b, err := os.ReadFile(p); err != nil {
+		return false, err
+	} else if len(b) == 8 && string(b[:3]) != "☃" {
+		return false, ErrNoLock
+	}
+	return false, nil
 }
 
 // Hold takes the world's session lock, so that no server can start on it while
@@ -334,6 +344,9 @@ func (w *World) Hold() (release func(), err error) {
 		}
 	}, nil
 }
+
+// ErrNoLock is returned for worlds last opened by a version that does not lock them.
+var ErrNoLock = errors.New("servers before Minecraft 1.16 do not lock their world, so chunkback cannot tell whether one is running and does not change it. Use chunkback export instead")
 
 var ErrInUse = errors.New("the world is open in a running server or game")
 

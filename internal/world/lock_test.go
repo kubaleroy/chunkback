@@ -61,3 +61,18 @@ func TestHold(t *testing.T) {
 		t.Error("still locked")
 	}
 }
+
+func TestOldSessionLock(t *testing.T) {
+	w := &World{Dir: t.TempDir()}
+	p := filepath.Join(w.Dir, "session.lock")
+	os.WriteFile(p, []byte{0, 0, 1, 0x6f, 0, 0x2a, 0xa0, 0xe2}, 0o644)
+	if _, err := w.Hold(); err != ErrNoLock {
+		t.Error("a 1.15 server may be running, and nobody is told: ", err)
+	}
+	os.WriteFile(p, append([]byte("☃"), 0, 0x2a, 0xa0, 0xe2, 1), 0o644) // upgraded: the old rest stays
+	release, err := w.Hold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+}
