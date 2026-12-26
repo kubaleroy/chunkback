@@ -48,6 +48,18 @@ func Position(d *nbt.Doc) (x, z int, known bool) {
 	if p, ok := c["Position"].([]int32); ok && len(p) == 2 {
 		return int(p[0]), int(p[1]), true
 	}
+	// Points of interest have no position of their own, but their records do.
+	for _, s := range c.Sub("Sections", "sections") {
+		if s, ok := s.(nbt.Compound); ok {
+			for _, r := range s.Items("Records", "records") {
+				if r, ok := nbt.Unwrap(r).(nbt.Compound); ok {
+					if p, ok := r["pos"].([]int32); ok && len(p) == 3 {
+						return int(p[0] >> 4), int(p[2] >> 4), true
+					}
+				}
+			}
+		}
+	}
 	xv, ok1 := nbt.Int(c["xPos"])
 	zv, ok2 := nbt.Int(c["zPos"])
 	return xv, zv, ok1 && ok2
@@ -122,6 +134,9 @@ func ParseChunk(d *nbt.Doc) (*Chunk, error) {
 }
 
 func unpack(data []int64, palette int) ([]uint16, error) {
+	if palette > 4096 {
+		return nil, fmt.Errorf("a palette of %d", palette)
+	}
 	bits := 4
 	for 1<<bits < palette {
 		bits++

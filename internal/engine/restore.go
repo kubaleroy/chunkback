@@ -597,37 +597,3 @@ func (e *Engine) Restore(src *Snapshot, a Area) (*Result, error) {
 	}
 	return e.RestoreArea(src, a)
 }
-
-// Verify reads everything back and says which snapshots are affected by damage.
-func (e *Engine) Verify(progress func(done, total int)) ([]string, error) {
-	bad := e.Store.Verify(progress)
-	all, err := e.List()
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	hurt := map[Hash]int{}
-	for _, s := range all {
-		used, err := e.used([]*Snapshot{s})
-		if err != nil {
-			out = append(out, fmt.Sprintf("snapshot %s: %v", s.ID, err))
-			continue
-		}
-		n := 0
-		for h := range used {
-			if _, broken := bad[h]; broken || !e.Store.Has(h) {
-				n++
-				hurt[h]++
-			}
-		}
-		if n > 0 {
-			out = append(out, fmt.Sprintf("snapshot %s: %d pieces of data are damaged", s.ID, n))
-		}
-	}
-	for h, err := range bad {
-		if hurt[h] == 0 {
-			out = append(out, fmt.Sprintf("unused data: %v", err))
-		}
-	}
-	return out, nil
-}

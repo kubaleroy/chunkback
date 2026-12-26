@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"errors"
+	"flag"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -156,5 +157,133 @@ func TestAbortLeavesNothing(t *testing.T) {
 	ents, _ := os.ReadDir(filepath.Join(dir, "packs"))
 	if len(ents) != 0 {
 		t.Errorf("left behind: %v", ents)
+	}
+}
+
+var everyBit = flag.Bool("every-bit", false, "try every bit instead of every eleventh")
+
+func TestInitAfterCrash(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "r")
+	for _, d := range []string{"packs", "cache"} {
+		os.MkdirAll(filepath.Join(dir, d), 0o755)
+	}
+	os.WriteFile(filepath.Join(dir, ".tmp-123"), []byte("{"), 0o644)
+	if err := Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	open(t, dir)
+	dir = filepath.Join(t.TempDir(), "r")
+	os.MkdirAll(filepath.Join(dir, "packs"), 0o755)
+	os.WriteFile(filepath.Join(dir, "packs", "x.pack"), []byte("data"), 0o644)
+	if Init(dir) == nil {
+		t.Error("took over a folder with something in it")
+	}
+}
+
+// A flipped bit in a pack is noticed wherever it is. The one exception is the
+// zstd frame header, where a few bits do not matter; what is read back then
+// still has the right checksum.
+func TestVerifyNoticesEveryBit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "r")
+	Init(dir)
+	s := open(t, dir)
+	w := s.NewWriter()
+	r := rand.New(rand.NewSource(3))
+	text := bytes.Repeat([]byte("some text that packs well "), 40)
+	r.Read(text[:300])
+	h, _ := w.Put(text, Hash{})
+	w.Commit()
+	w = s.NewWriter()
+	w.Put(edit(r, text), h)
+	w.Put([]byte("short"), Hash{})
+	w.Commit()
+	if s.Verify(nil); len(s.Damaged()) > 0 {
+		t.Fatal(s.Damaged())
+	}
+	m, _ := filepath.Glob(filepath.Join(dir, "packs", "*.pack"))
+	for _, p := range m {
+		good, _ := os.ReadFile(p)
+		starts := map[int]bool{}
+		for _, l := range s.index {
+			if filepath.Join(dir, "packs", l.pack.name) == p {
+				starts[int(l.off)+recHead] = true
+			}
+		}
+		step := 1
+		if !*everyBit {
+			step = 11
+		}
+		for i := 0; i < len(good)*8; i += step {
+			bad := bytes.Clone(good)
+			bad[i/8] ^= 1 << (i % 8)
+			os.WriteFile(p, bad, 0o644)
+			s, err := Open(dir)
+			if err != nil {
+				t.Fatalf("byte %d of %d: cannot open: %v", i/8, len(good), err)
+			}
+			if n := len(s.Verify(nil)) + len(s.Damaged()); n == 0 && !starts[i/8-4] && !starts[i/8-5] {
+				t.Errorf("bit %d of byte %d of %d was not noticed", i%8, i/8, len(good))
+			}
+			s.Close()
+		}
+		os.WriteFile(p, good, 0o644)
+	}
+}
+
+func TestDamagedDataIsReplaced(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "r")
+	Init(dir)
+	s := open(t, dir)
+	data := make([]byte, 5000)
+	rand.New(rand.NewSource(2)).Read(data)
+	w := s.NewWriter()
+	h, _ := w.Put(data, Hash{})
+	w.Commit()
+	m, _ := filepath.Glob(filepath.Join(dir, "packs", "*.pack"))
+	b, _ := os.ReadFile(m[0])
+	b[2000] ^= 1
+	os.WriteFile(m[0], b, 0o644)
+	open(t, dir).Verify(nil)
+	s = open(t, dir) // another process still knows
+	w = s.NewWriter()
+	w.Put(data, Hash{})
+	w.Commit()
+	for _, s := range []*Store{s, open(t, dir)} {
+		if got, err := s.Get(h); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("not replaced: %v", err)
+		}
+		if bad := s.Verify(nil); len(bad) > 0 {
+			t.Error(bad)
+		}
+	}
+}
+
+// A reader in another process keeps working when packs are replaced.
+func TestReaderDuringGC(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "r")
+	Init(dir)
+	s, reader := open(t, dir), open(t, dir)
+	keep := map[Hash]bool{}
+	r := rand.New(rand.NewSource(4))
+	for i := range 40 {
+		w := s.NewWriter()
+		b := make([]byte, 3000)
+		r.Read(b)
+		h, _ := w.Put(b, Hash{})
+		w.Commit()
+		if i%2 == 0 {
+			keep[h] = true
+		}
+		if i == 20 {
+			reader.Reload()
+		}
+	}
+	if freed, err := s.GC(keep); err != nil || freed <= 0 {
+		t.Fatal(freed, err)
+	}
+	for h := range keep {
+		if _, err := reader.Get(h); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

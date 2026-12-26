@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -92,6 +93,8 @@ type Snapshot struct {
 	Bytes    int64          `json:"bytes"` // added to the repository
 	Millis   int64          `json:"ms"`
 	Problems []string       `json:"problems,omitempty"`
+
+	damage string // what is wrong with the file this was read from
 }
 
 // Slots is the content of one region file: which chunks it has, where their
@@ -159,11 +162,17 @@ func decodeSlots(b []byte) (*Slots, error) {
 
 // List returns all snapshots, oldest first.
 func (e *Engine) List() ([]*Snapshot, error) {
+	out, _, err := e.list()
+	return out, err
+}
+
+// list also returns the snapshots whose files are too damaged to be used.
+func (e *Engine) list() (out []*Snapshot, lost map[string]error, err error) {
 	ents, err := os.ReadDir(filepath.Join(e.Store.Dir, "snapshots"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []*Snapshot
+	lost = map[string]error{}
 	for _, en := range ents {
 		id, ok := strings.CutSuffix(en.Name(), ".json")
 		if !ok || strings.HasPrefix(id, ".") {
@@ -174,12 +183,13 @@ func (e *Engine) List() ([]*Snapshot, error) {
 			continue // removed meanwhile
 		}
 		if err != nil {
-			return nil, fmt.Errorf("snapshot %s: %w", id, err)
+			lost[id] = err
+			continue
 		}
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
-	return out, nil
+	return out, lost, nil
 }
 
 func validID(id string) bool {
@@ -212,16 +222,75 @@ func (e *Engine) load(id string) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Snapshot{}
-	if err := json.Unmarshal(b, s); err != nil {
+	s, err := decodeSnapshot(id, b)
+	if err != nil {
 		return nil, err
+	}
+	if s.damage != "" { // some of the hashes may be wrong
+		if !e.Store.Has(s.Tree) {
+			return nil, errors.New("the file is damaged")
+		}
+		if !e.Store.Has(s.Sites) {
+			s.Sites = Hash{}
+		}
 	}
 	e.meta[id] = cachedMeta{s, st.ModTime(), st.Size()}
 	return s, nil
 }
 
-func (e *Engine) save(s *Snapshot) error {
+const sumMark = ",\n \"sum\": \""
+
+// encodeSnapshot writes JSON whose last field is a checksum of all before it.
+func encodeSnapshot(s *Snapshot) ([]byte, error) {
 	b, err := json.MarshalIndent(s, "", " ")
+	if err != nil {
+		return nil, err
+	}
+	b = b[:len(b)-2]
+	return append(b, sumMark+store.Sum(b).String()+"\"\n}"...), nil
+}
+
+var treeRe = regexp.MustCompile(`"tree": "([0-9a-f]{32})"`)
+
+// decodeSnapshot reads what encodeSnapshot wrote. From a damaged file it gets
+// what it can: the data of the snapshot is still there, and must not be thrown
+// away because a label is unreadable.
+func decodeSnapshot(id string, b []byte) (*Snapshot, error) {
+	s := &Snapshot{}
+	err := json.Unmarshal(b, s)
+	if i := bytes.LastIndex(b, []byte(sumMark)); i < 0 {
+		s.damage = "the checksum is missing"
+	} else if string(b[i+len(sumMark):]) != store.Sum(b[:i]).String()+"\"\n}" {
+		s.damage = "it does not match its checksum"
+	}
+	if err == nil && s.ID == id && (s.damage == "" || !bytes.Contains(b, []byte(`"sum"`))) {
+		return s, nil
+	}
+	if s.damage == "" {
+		s.damage = "it is not a snapshot"
+	}
+	if err != nil {
+		m := treeRe.FindSubmatch(b)
+		if m == nil {
+			return nil, errors.New("the file is damaged")
+		}
+		s = &Snapshot{damage: "it cannot be read completely"}
+		_ = s.Tree.UnmarshalText(m[1])
+	}
+	t, err := time.Parse(idFormat, id)
+	if err != nil {
+		return nil, errors.New("the file is damaged")
+	}
+	// Pinned, because it may have been.
+	s.ID, s.Time, s.Pinned = id, t, true
+	s.Problems = append(s.Problems, "the description of this snapshot is damaged")
+	return s, nil
+}
+
+const idFormat = "20060102-150405"
+
+func (e *Engine) save(s *Snapshot) error {
+	b, err := encodeSnapshot(s)
 	if err != nil {
 		return err
 	}

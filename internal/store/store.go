@@ -18,9 +18,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -72,9 +74,9 @@ type loc struct {
 type pack struct {
 	name string
 	size int64
-	n    int
 	mu   sync.Mutex
 	f    *os.File
+	bad  string // what is wrong with the file itself, not with one blob
 }
 
 // Store is an open repository.
@@ -84,6 +86,12 @@ type Store struct {
 	mu    sync.RWMutex
 	index map[Hash]loc
 	packs map[string]*pack
+
+	badMu sync.Mutex
+	bad   map[Hash]bool // known to be damaged; written again when seen again
+
+	openMu sync.Mutex
+	open   []*pack // oldest first
 
 	enc *zstd.Encoder
 	dec *zstd.Decoder
@@ -108,9 +116,34 @@ func Init(dir string) error {
 		if _, err := os.Stat(filepath.Join(dir, "chunkback.json")); err == nil {
 			return nil
 		}
+		if unfinished(dir, ents) {
+			return create(dir)
+		}
 		return fmt.Errorf("%s is not empty and is not a chunkback repository", dir)
 	}
-	for _, d := range []string{"packs", "snapshots", "cache"} {
+	return create(dir)
+}
+
+var folders = []string{"packs", "snapshots", "cache"}
+
+// unfinished reports whether dir is what a crash during Init leaves behind.
+func unfinished(dir string, ents []os.DirEntry) bool {
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			continue
+		}
+		if !slices.Contains(folders, e.Name()) {
+			return false
+		}
+		if in, err := os.ReadDir(filepath.Join(dir, e.Name())); err != nil || len(in) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func create(dir string) error {
+	for _, d := range folders {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			return err
 		}
@@ -135,7 +168,8 @@ func Open(dir string) (*Store, error) {
 	if info.Format != 1 {
 		return nil, fmt.Errorf("%s uses repository format %d; this version of chunkback only knows 1", dir, info.Format)
 	}
-	s := &Store{Dir: dir, cache: map[Hash][]byte{}}
+	s := &Store{Dir: dir, cache: map[Hash][]byte{}, bad: map[Hash]bool{}}
+	s.loadDamaged()
 	if s.enc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression), zstd.WithWindowSize(1<<20)); err != nil {
 		return nil, err
 	}
@@ -149,13 +183,24 @@ func Open(dir string) (*Store, error) {
 func (s *Store) Reload() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.reload()
+	_, err := s.reload()
+	return err
 }
 
-func (s *Store) reload() error {
+func (s *Store) reload() (changed bool, err error) {
+	for try := 0; ; try++ {
+		changed, err = s.reloadOnce()
+		if !os.IsNotExist(err) || try == 10 {
+			return changed, err
+		}
+		time.Sleep(10 * time.Millisecond) // another process is cleaning up
+	}
+}
+
+func (s *Store) reloadOnce() (changed bool, err error) {
 	ents, err := os.ReadDir(filepath.Join(s.Dir, "packs"))
 	if err != nil {
-		return err
+		return false, err
 	}
 	names := map[string]bool{}
 	for _, e := range ents {
@@ -168,7 +213,7 @@ func (s *Store) reload() error {
 		same = same && names[n]
 	}
 	if same && s.index != nil {
-		return nil
+		return false, nil
 	}
 	sorted := make([]string, 0, len(names))
 	for n := range names {
@@ -182,8 +227,8 @@ func (s *Store) reload() error {
 		if p == nil {
 			p = &pack{name: n}
 		}
-		if err := s.loadIndex(p, index); err != nil {
-			return fmt.Errorf("pack %s: %w (run 'chunkback verify')", n, err)
+		if err := s.loadPack(p, index); err != nil {
+			return false, fmt.Errorf("pack %s: %w", n, err)
 		}
 		packs[n] = p
 	}
@@ -193,7 +238,7 @@ func (s *Store) reload() error {
 		}
 	}
 	s.index, s.packs = index, packs
-	return nil
+	return true, nil
 }
 
 func (p *pack) close() {
@@ -205,17 +250,114 @@ func (p *pack) close() {
 	p.mu.Unlock()
 }
 
-func (s *Store) file(p *pack) (*os.File, error) {
+const maxOpen = 64
+
+// readAt reads from a pack, opening it if needed.
+func (s *Store) readAt(p *pack, b []byte, off int64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.f == nil {
 		f, err := os.Open(filepath.Join(s.Dir, "packs", p.name))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		p.f = f
+		s.openMu.Lock()
+		s.open = append(s.open, p)
+		if len(s.open) > maxOpen {
+			if old := s.open[0]; old != p && old.mu.TryLock() {
+				if old.f != nil {
+					old.f.Close()
+					old.f = nil
+				}
+				old.mu.Unlock()
+				s.open = s.open[1:]
+			}
+		}
+		s.openMu.Unlock()
 	}
-	return p.f, nil
+	_, err := p.f.ReadAt(b, off)
+	return err
+}
+
+// loadPack adds a pack to the index. If the pack's own index is damaged, the
+// records that can still be found in it are used.
+func (s *Store) loadPack(p *pack, into map[Hash]loc) error {
+	found := map[Hash]loc{}
+	err := s.loadIndex(p, found)
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return err // it could not be read at all; that may be temporary
+	}
+	if err != nil {
+		p.bad = err.Error()
+		clear(found)
+		if err := s.scan(p, found); err != nil {
+			return err
+		}
+		p.bad += fmt.Sprintf("; %d pieces of data in it can still be used", len(found))
+	}
+	for h, l := range found {
+		if _, dup := into[h]; !dup || l.kind == kindFull {
+			into[h] = l
+		}
+	}
+	return nil
+}
+
+// scan rebuilds the index of a pack from its records, as far as they go.
+func (s *Store) scan(p *pack, into map[Hash]loc) error {
+	f, err := os.Open(filepath.Join(s.Dir, "packs", p.name))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 1<<20)
+	if _, err := r.Discard(len(packMagic)); err != nil {
+		return nil
+	}
+	head := make([]byte, recHead)
+	for off := int64(len(packMagic)); ; {
+		if _, err := io.ReadFull(r, head); err != nil {
+			return nil
+		}
+		h, l := parseHead(head)
+		l.pack, l.off = p, off
+		if l.kind > kindDelta || l.raw > maxBlob || off+recHead+int64(l.comp) > p.size {
+			return nil // the index starts here, or something unreadable
+		}
+		data := make([]byte, l.comp)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return nil
+		}
+		if l.kind == kindDelta {
+			l.chain = 1 // the real length is not known here
+			if b, ok := into[l.base]; ok {
+				l.chain = min(b.chain+1, maxChain)
+			}
+		}
+		if _, err := s.dec.DecodeAll(data, nil); err == nil {
+			into[h] = l
+		}
+		off += recHead + int64(l.comp)
+	}
+}
+
+func parseHead(b []byte) (h Hash, l loc) {
+	l.kind = b[0]
+	copy(h[:], b[1:])
+	copy(l.base[:], b[17:])
+	l.raw = binary.BigEndian.Uint32(b[33:])
+	l.comp = binary.BigEndian.Uint32(b[37:])
+	return h, l
+}
+
+func (l loc) appendHead(b []byte, h Hash) []byte {
+	b = append(b, l.kind)
+	b = append(b, h[:]...)
+	b = append(b, l.base[:]...)
+	b = binary.BigEndian.AppendUint32(b, l.raw)
+	return binary.BigEndian.AppendUint32(b, l.comp)
 }
 
 // Footer: entries, sha256 of the entries, u32 count, idxMagic.
@@ -231,9 +373,16 @@ func (s *Store) loadIndex(p *pack, into map[Hash]loc) error {
 	if err != nil {
 		return err
 	}
-	p.size = st.Size()
+	p.size, p.bad = st.Size(), ""
 	if p.size < int64(len(packMagic)+footTail) {
 		return errors.New("file is cut off")
+	}
+	magic := make([]byte, len(packMagic))
+	if _, err := f.ReadAt(magic, 0); err != nil {
+		return err
+	}
+	if string(magic) != packMagic {
+		p.bad = "its first bytes are damaged"
 	}
 	tail := make([]byte, footTail)
 	if _, err := f.ReadAt(tail, p.size-footTail); err != nil {
@@ -254,30 +403,70 @@ func (s *Store) loadIndex(p *pack, into map[Hash]loc) error {
 	if sum := sha256.Sum256(b); !bytes.Equal(sum[:], tail[:32]) {
 		return errors.New("index is damaged")
 	}
-	p.n = int(n)
 	for ; len(b) > 0; b = b[idxEntry:] {
-		l := loc{pack: p, kind: b[0]}
-		var h Hash
-		copy(h[:], b[1:])
-		copy(l.base[:], b[17:])
-		l.raw = binary.BigEndian.Uint32(b[33:])
-		l.comp = binary.BigEndian.Uint32(b[37:])
+		h, l := parseHead(b)
+		l.pack = p
 		l.off = int64(binary.BigEndian.Uint64(b[41:]))
 		l.chain = uint8(l.off >> 56)
 		l.off &= 1<<56 - 1
-		if _, dup := into[h]; !dup || l.kind == kindFull {
-			into[h] = l
-		}
+		into[h] = l
 	}
 	return nil
 }
 
-// Has reports whether a blob is stored.
+func (s *Store) damagedPath() string { return filepath.Join(s.Dir, "cache", "damaged") }
+
+func (s *Store) loadDamaged() {
+	b, _ := os.ReadFile(s.damagedPath())
+	for _, l := range strings.Fields(string(b)) {
+		var h Hash
+		if h.UnmarshalText([]byte(l)) == nil {
+			s.bad[h] = true
+		}
+	}
+}
+
+// saveDamaged tells other processes, now and later, what not to rely on.
+func (s *Store) saveDamaged() {
+	s.badMu.Lock()
+	defer s.badMu.Unlock()
+	if len(s.bad) == 0 {
+		os.Remove(s.damagedPath())
+		return
+	}
+	var b strings.Builder
+	for h := range s.bad {
+		b.WriteString(h.String() + "\n")
+	}
+	_ = writeAtomic(s.damagedPath(), []byte(b.String()))
+}
+
+func (s *Store) isBad(h Hash) bool {
+	s.badMu.Lock()
+	defer s.badMu.Unlock()
+	return s.bad[h]
+}
+
+// Damaged lists pack files that are damaged as a whole.
+func (s *Store) Damaged() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []string
+	for _, p := range s.packs {
+		if p.bad != "" {
+			out = append(out, fmt.Sprintf("packs/%s: %s", p.name, p.bad))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Has reports whether a blob is stored and not known to be damaged.
 func (s *Store) Has(h Hash) bool {
 	s.mu.RLock()
 	_, ok := s.index[h]
 	s.mu.RUnlock()
-	return ok
+	return ok && !s.isBad(h)
 }
 
 // DamagedError says that a stored blob can no longer be read correctly.
@@ -302,9 +491,22 @@ func (s *Store) Get(h Hash) ([]byte, error) {
 		return b, nil
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	b, err := s.get(h, 0)
+	b, err := s.get(h, 0, nil)
+	s.mu.RUnlock()
+	if err != nil { // perhaps another process added or replaced packs
+		s.mu.Lock()
+		changed, _ := s.reload()
+		s.mu.Unlock()
+		if changed {
+			s.mu.RLock()
+			b, err = s.get(h, 0, nil)
+			s.mu.RUnlock()
+		}
+	}
 	if err != nil {
+		s.badMu.Lock()
+		s.bad[h] = true
+		s.badMu.Unlock()
 		return nil, err
 	}
 	s.remember(h, b)
@@ -329,7 +531,13 @@ func (s *Store) remember(h Hash, b []byte) {
 	s.cacheMu.Unlock()
 }
 
-func (s *Store) get(h Hash, depth int) ([]byte, error) {
+// get reads a blob from disk. bases, if set, keeps deltas' bases at hand.
+func (s *Store) get(h Hash, depth int, bases *recent) ([]byte, error) {
+	if depth > 0 && bases != nil {
+		if b := bases.get(h); b != nil {
+			return b, nil
+		}
+	}
 	l, ok := s.index[h]
 	if !ok {
 		return nil, &DamagedError{h, errors.New("it is missing")}
@@ -342,7 +550,7 @@ func (s *Store) get(h Hash, depth int) ([]byte, error) {
 		return nil, &DamagedError{h, err}
 	}
 	if l.kind == kindDelta {
-		base, err := s.get(l.base, depth+1)
+		base, err := s.get(l.base, depth+1, bases)
 		if err != nil {
 			return nil, err
 		}
@@ -353,19 +561,21 @@ func (s *Store) get(h Hash, depth int) ([]byte, error) {
 	if Sum(body) != h {
 		return nil, &DamagedError{h, errors.New("content does not match its checksum")}
 	}
+	if bases != nil {
+		bases.put(h, body)
+	}
 	return body, nil
 }
 
 func (s *Store) record(h Hash, l loc) ([]byte, error) {
-	f, err := s.file(l.pack)
-	if err != nil {
-		return nil, err
+	if l.off+recHead+int64(l.comp) > l.pack.size {
+		return nil, errors.New("it lies past the end of its pack")
 	}
 	b := make([]byte, recHead+int(l.comp))
-	if _, err := f.ReadAt(b, l.off); err != nil {
+	if err := s.readAt(l.pack, b, l.off); err != nil {
 		return nil, err
 	}
-	if !bytes.Equal(b[1:17], h[:]) {
+	if !bytes.Equal(b[:recHead], l.appendHead(nil, h)) {
 		return nil, errors.New("record header does not match the index")
 	}
 	return s.dec.DecodeAll(b[recHead:], nil)
@@ -402,7 +612,7 @@ func (w *Writer) Put(b []byte, base Hash) (Hash, error) {
 	full := w.s.enc.EncodeAll(b, nil)
 	l := loc{kind: kindFull, raw: uint32(len(b))}
 	data := full
-	if !base.IsZero() && base != h && len(full) > 200 {
+	if !base.IsZero() && base != h && len(full) > 200 && !w.s.isBad(h) { // a replacement stands alone
 		w.s.mu.RLock()
 		bl, ok := w.s.index[base]
 		w.s.mu.RUnlock()
@@ -446,12 +656,7 @@ func (w *Writer) append(h Hash, l loc, data []byte) error {
 		}
 	}
 	l.off = w.off
-	head := make([]byte, 0, idxEntry)
-	head = append(head, l.kind)
-	head = append(head, h[:]...)
-	head = append(head, l.base[:]...)
-	head = binary.BigEndian.AppendUint32(head, l.raw)
-	head = binary.BigEndian.AppendUint32(head, l.comp)
+	head := l.appendHead(make([]byte, 0, idxEntry), h)
 	if _, err := w.w.Write(head); err != nil {
 		return err
 	}
@@ -497,13 +702,30 @@ func (w *Writer) finish() error {
 	}
 	var rnd [4]byte
 	rand.Read(rnd[:])
-	name := fmt.Sprintf("%s-%x.pack", time.Now().UTC().Format("20060102T150405.000000"), rnd)
+	name := fmt.Sprintf("%s-%x.pack", w.s.nextStamp(), rnd)
 	if err := os.Rename(f.Name(), filepath.Join(w.s.Dir, "packs", name)); err != nil {
 		os.Remove(f.Name())
 		return err
 	}
 	w.done = append(w.done, &pack{name: name})
 	return nil
+}
+
+const stamp = "20060102T150405.000000"
+
+// nextStamp is the time, or a bit after the newest pack if the clock went
+// back: of two copies of a blob, the one in the last pack counts.
+func (s *Store) nextStamp() string {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	ents, _ := os.ReadDir(filepath.Join(s.Dir, "packs"))
+	for _, e := range ents {
+		if n := e.Name(); strings.HasSuffix(n, ".pack") && len(n) > len(stamp) {
+			if t, err := time.Parse(stamp, n[:len(stamp)]); err == nil && !t.Before(now) {
+				now = t.Add(time.Microsecond)
+			}
+		}
+	}
+	return now.Format(stamp)
 }
 
 // Commit makes everything written so far durable and visible.
@@ -513,17 +735,40 @@ func (w *Writer) Commit() error {
 	if err := w.finish(); err != nil {
 		return err
 	}
-	syncDir(filepath.Join(w.s.Dir, "packs"))
+	SyncDir(filepath.Join(w.s.Dir, "packs"))
+	if err := w.show(); err != nil {
+		return err
+	}
+	w.s.badMu.Lock()
+	healed := false
+	for h := range w.added {
+		healed = healed || w.s.bad[h]
+		delete(w.s.bad, h)
+	}
+	w.s.badMu.Unlock()
+	if healed {
+		w.s.saveDamaged()
+	}
+	w.added = map[Hash]loc{}
+	return nil
+}
+
+func (w *Writer) show() error {
 	w.s.mu.Lock()
 	defer w.s.mu.Unlock()
 	for _, p := range w.done {
-		if err := w.s.loadIndex(p, w.s.index); err != nil {
+		if err := w.s.loadPack(p, w.s.index); err != nil {
 			return err
+		}
+		if p.bad != "" {
+			return fmt.Errorf("pack %s did not reach the disk intact: %s", p.name, p.bad)
+		}
+		if old := w.s.packs[p.name]; old != nil {
+			old.close()
 		}
 		w.s.packs[p.name] = p
 	}
 	w.done = nil
-	w.added = map[Hash]loc{}
 	return nil
 }
 
@@ -539,7 +784,10 @@ func (w *Writer) Abort() {
 	for _, p := range w.done {
 		os.Remove(filepath.Join(w.s.Dir, "packs", p.name))
 	}
-	w.done = nil
+	if len(w.done) > 0 {
+		w.done = nil
+		_ = w.s.Reload() // a reader may have come across them already
+	}
 }
 
 // Stats describes the size of the store.
@@ -573,6 +821,9 @@ func (s *Store) Lock(exclusive bool, wait time.Duration) (func(), error) {
 			ok, err = l.TryRLock()
 		}
 		if err != nil {
+			if !exclusive && errors.Is(err, syscall.EROFS) {
+				return func() {}, nil // nobody can write here
+			}
 			return nil, err
 		}
 		if ok {
@@ -588,7 +839,7 @@ func (s *Store) Lock(exclusive bool, wait time.Duration) (func(), error) {
 // GC removes blobs that are not in keep, rewriting packs that hold garbage and
 // merging small ones. The caller holds the exclusive lock.
 func (s *Store) GC(keep map[Hash]bool) (freed int64, err error) {
-	s.clean()
+	s.Clean()
 	s.mu.RLock()
 	// A delta needs its base, whether or not a snapshot still does.
 	need := make(map[Hash]bool, len(keep))
@@ -597,7 +848,7 @@ func (s *Store) GC(keep map[Hash]bool) (freed int64, err error) {
 			l, ok := s.index[h]
 			if !ok {
 				s.mu.RUnlock()
-				return 0, &DamagedError{h, errors.New("it is missing; nothing was removed")}
+				return 0, &DamagedError{h, errors.New("it is missing; nothing was cleaned up")}
 			}
 			need[h] = true
 			h = l.base
@@ -619,7 +870,7 @@ func (s *Store) GC(keep map[Hash]bool) (freed int64, err error) {
 	for p, st := range stats {
 		before += p.size
 		st.dead = p.size - st.live
-		if st.dead > p.size/5 {
+		if st.dead > p.size/5 || p.bad != "" {
 			rewrite[p] = true
 		} else if p.size < packTarget/4 {
 			small = append(small, p)
@@ -651,58 +902,95 @@ func (s *Store) GC(keep map[Hash]bool) (freed int64, err error) {
 		}
 		return a.off < b.off
 	})
-	w := s.NewWriter()
-	defer w.Abort()
-	for _, m := range move {
-		f, err := s.file(m.l.pack)
-		if err != nil {
-			return 0, err
-		}
-		data := make([]byte, recHead+int(m.l.comp))
-		if _, err := f.ReadAt(data, m.l.off); err != nil {
-			return 0, err
-		}
-		// Check before copying: the old pack is about to be deleted.
-		if _, err := s.record(m.h, m.l); err != nil {
-			return 0, &DamagedError{m.h, err}
-		}
-		if err := w.append(m.h, m.l, data[recHead:]); err != nil {
-			return 0, err
-		}
-	}
-	w.mu.Lock()
-	err = w.finish()
-	w.done = nil // from here on the new packs stay
-	w.mu.Unlock()
-	if err != nil {
-		return 0, err
-	}
-	syncDir(filepath.Join(s.Dir, "packs"))
-	s.mu.Lock() // no reads while files go away
-	for p := range rewrite {
-		p.close()
-		if e := os.Remove(filepath.Join(s.Dir, "packs", p.name)); err == nil {
+	defer func() {
+		s.mu.Lock()
+		if _, e := s.reload(); err == nil {
 			err = e
 		}
+		s.mu.Unlock()
+		s.cacheMu.Lock()
+		s.cache, s.order, s.cached = map[Hash][]byte{}, nil, 0
+		s.cacheMu.Unlock()
+		freed = before - s.Stats().Bytes
+	}()
+	remove := func(ps []*pack) error {
+		s.mu.Lock() // no reads while files go away
+		defer s.mu.Unlock()
+		for _, p := range ps {
+			p.close()
+			if err := os.Remove(filepath.Join(s.Dir, "packs", p.name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		return nil
 	}
-	if e := s.reload(); err == nil {
-		err = e
+	// Packs with nothing left in them go first, because the disk may be full.
+	var empty []*pack
+	for p := range rewrite {
+		if stats[p].live == 0 {
+			empty = append(empty, p)
+		}
 	}
-	s.mu.Unlock()
-	s.cacheMu.Lock()
-	s.cache, s.order, s.cached = map[Hash][]byte{}, nil, 0
-	s.cacheMu.Unlock()
-	if err != nil {
+	if err := remove(empty); err != nil {
 		return 0, err
 	}
-	return before - s.Stats().Bytes, nil
+	w := s.NewWriter()
+	defer w.Abort()
+	var moved []*pack
+	flushed := int64(0)
+	flush := func() error {
+		w.mu.Lock()
+		err := w.finish()
+		w.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		SyncDir(filepath.Join(s.Dir, "packs"))
+		if err := w.show(); err != nil { // from here on the new packs stay
+			return err
+		}
+		flushed = w.Bytes
+		err = remove(moved)
+		moved = nil
+		return err
+	}
+	for i := 0; i < len(move); {
+		p, intact := move[i].l.pack, true
+		for ; i < len(move) && move[i].l.pack == p; i++ {
+			m := move[i]
+			// Check before copying: the old pack is about to be deleted.
+			if _, err := s.record(m.h, m.l); err != nil {
+				intact = false // leave this pack as it is
+				continue
+			}
+			data := make([]byte, m.l.comp)
+			if err := s.readAt(p, data, m.l.off+recHead); err != nil {
+				return 0, err
+			}
+			if err := w.append(m.h, m.l, data); err != nil {
+				return 0, err
+			}
+		}
+		if intact {
+			moved = append(moved, p)
+		}
+		if w.Bytes-flushed >= packTarget {
+			if err := flush(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return 0, flush()
 }
 
-// clean removes temporary files left by a crash.
-func (s *Store) clean() {
-	m, _ := filepath.Glob(filepath.Join(s.Dir, "packs", "new-*.tmp"))
-	for _, f := range m {
-		os.Remove(f)
+// Clean removes temporary files left by a crash. The caller holds the
+// exclusive lock.
+func (s *Store) Clean() {
+	for _, g := range []string{"packs/new-*.tmp", "snapshots/.chunkback-*.tmp", "cache/.tmp-*", "cache/state-*.tmp"} {
+		m, _ := filepath.Glob(filepath.Join(s.Dir, g))
+		for _, f := range m {
+			os.Remove(f)
+		}
 	}
 }
 
@@ -713,7 +1001,15 @@ func (s *Store) Verify(progress func(done, total int)) map[Hash]error {
 	for h := range s.index {
 		hs = append(hs, h)
 	}
+	sort.Slice(hs, func(i, j int) bool { // the order on disk
+		a, b := s.index[hs[i]], s.index[hs[j]]
+		if a.pack != b.pack {
+			return a.pack.name < b.pack.name
+		}
+		return a.off < b.off
+	})
 	s.mu.RUnlock()
+	bases := &recent{m: map[Hash][]byte{}}
 	bad := map[Hash]error{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -734,7 +1030,7 @@ func (s *Store) Verify(progress func(done, total int)) map[Hash]error {
 					return
 				}
 				s.mu.RLock()
-				_, err := s.get(hs[i], 0)
+				_, err := s.get(hs[i], 0, bases)
 				s.mu.RUnlock()
 				if err != nil {
 					mu.Lock()
@@ -745,7 +1041,42 @@ func (s *Store) Verify(progress func(done, total int)) map[Hash]error {
 		}()
 	}
 	wg.Wait()
+	s.badMu.Lock()
+	s.bad = map[Hash]bool{}
+	for h := range bad {
+		s.bad[h] = true
+	}
+	s.badMu.Unlock()
+	s.saveDamaged()
 	return bad
+}
+
+// recent keeps the last blobs that were read and found intact.
+type recent struct {
+	mu    sync.Mutex
+	m     map[Hash][]byte
+	order []Hash
+	size  int
+}
+
+func (r *recent) get(h Hash) []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.m[h]
+}
+
+func (r *recent) put(h Hash, b []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.m[h] != nil {
+		return
+	}
+	r.m[h] = b
+	r.order = append(r.order, h)
+	for r.size += len(b); r.size > cacheMax && len(r.order) > 1; r.order = r.order[1:] {
+		r.size -= len(r.m[r.order[0]])
+		delete(r.m, r.order[0])
+	}
 }
 
 // Close releases open files.
@@ -778,11 +1109,12 @@ func writeAtomic(path string, b []byte) error {
 	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
-	syncDir(filepath.Dir(path))
+	SyncDir(filepath.Dir(path))
 	return nil
 }
 
-func syncDir(dir string) {
+// SyncDir makes renames and removals in a folder durable.
+func SyncDir(dir string) {
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync() // not supported on Windows, where rename is enough
 		d.Close()
