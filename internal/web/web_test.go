@@ -294,6 +294,11 @@ func TestWhoMaySnapshot(t *testing.T) {
 		if w := do(s, "POST", "/api/snapshot", `{}`, h...); (w.Code == 200) != c.ok {
 			t.Errorf("%+v: %d", c.o, w.Code)
 		}
+		for busy := true; busy; time.Sleep(time.Millisecond) { // it writes into the folder of this test
+			s.mu.Lock()
+			busy = s.running() != nil
+			s.mu.Unlock()
+		}
 	}
 }
 
