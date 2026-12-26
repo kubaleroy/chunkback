@@ -2,11 +2,13 @@ package engine
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -575,4 +577,103 @@ func TestPrunePinsAndNewest(t *testing.T) {
 	}
 	// A reader that opened the repository before the clean-up can go on.
 	contents(t, other, last)
+}
+
+// Without a server to ask, an unchanged world is still an unchanged world.
+func TestSkipUnchangedWithoutServer(t *testing.T) {
+	e, w := fakeWorld(t)
+	if s := take(t, e, SnapshotOptions{SkipUnchanged: true}); s == nil {
+		t.Fatal("no first snapshot")
+	}
+	flushProblem := errors.New("no answer")
+	e.ask = func(bool) string { return flushProblem.Error() }
+	for range 2 {
+		s, err := e.Snapshot(SnapshotOptions{SkipUnchanged: true})
+		var sk *Skipped
+		if s != nil || !errors.As(err, &sk) || !strings.Contains(err.Error(), "no answer") {
+			t.Fatalf("%+v %v", s, err)
+		}
+	}
+	writeRegion(t, filepath.Join(w, "region/r.0.0.mca"), region(0, 0, 40, 5), past.Add(time.Second))
+	if s := take(t, e, SnapshotOptions{SkipUnchanged: true}); s == nil || !hasProblem(s, "no answer") {
+		t.Fatalf("%+v", s)
+	}
+	if s, err := e.Snapshot(SnapshotOptions{SkipUnchanged: true}); s != nil || err == nil {
+		t.Fatalf("%+v %v", s, err)
+	}
+	e.ask = func(bool) string { return "" }
+	if s := take(t, e, SnapshotOptions{SkipUnchanged: true}); s != nil {
+		t.Errorf("the server is back, but nothing changed: %+v", s)
+	}
+}
+
+// A damaged pack stays where it is. Scheduled snapshots store what was lost
+// again even if the world did not change, and cleaning up keeps its hands off.
+func TestDamagedPackIsSetAside(t *testing.T) {
+	e, w := fakeWorld(t)
+	first := clean(t, e)
+	want := contents(t, e, first)
+	m, _ := filepath.Glob(filepath.Join(e.Store.Dir, "packs/*.pack"))
+	b, _ := os.ReadFile(m[0])
+	b = b[:len(b)/2]
+	os.WriteFile(m[0], b, 0o644)
+	e = openEngine(t, e.Store.Dir, w)
+	if d := e.Store.Damaged(); len(d) != 1 || !strings.Contains(d[0], filepath.Base(m[0])) {
+		t.Fatalf("damaged: %v", d)
+	}
+	if err := e.Export(first, filepath.Join(t.TempDir(), "x")); err == nil {
+		t.Error("exported a snapshot with lost data")
+	}
+	if _, err := e.Remove(nil); err == nil {
+		t.Error("cleaned up although a snapshot needs what was lost")
+	}
+	s := take(t, e, SnapshotOptions{SkipUnchanged: true})
+	if s == nil {
+		t.Fatal("nothing was stored again")
+	}
+	sameContents(t, contents(t, e, s), want)
+	if s := take(t, e, SnapshotOptions{SkipUnchanged: true}); s != nil {
+		t.Errorf("again: %+v", s)
+	}
+	out, _ := e.Verify(nil)
+	if text := strings.Join(out, "\n"); !strings.Contains(text, filepath.Base(m[0])) || strings.Contains(text, s.ID) {
+		t.Errorf("verify: %s", text)
+	}
+	e.Remove(nil)
+	e.Remove([]*Snapshot{first})
+	if now, err := os.ReadFile(m[0]); err != nil || !bytes.Equal(now, b) {
+		t.Error("the damaged pack was touched", err)
+	}
+	e = openEngine(t, e.Store.Dir, w)
+	sameContents(t, contents(t, e, s), want)
+}
+
+// One of several packs is cut: verify tells which regions are affected, and
+// the others can be restored.
+func TestRestoreBesideDamage(t *testing.T) {
+	e, w := fakeWorld(t)
+	clean(t, e)
+	before, _ := filepath.Glob(filepath.Join(e.Store.Dir, "packs/*.pack"))
+	writeRegion(t, filepath.Join(w, "region/r.5.5.mca"), region(160, 160, 30, 1), past)
+	s := clean(t, e)
+	after, _ := filepath.Glob(filepath.Join(e.Store.Dir, "packs/*.pack"))
+	for _, p := range after {
+		if !slices.Contains(before, p) {
+			b, _ := os.ReadFile(p)
+			b[100] ^= 1
+			os.WriteFile(p, b, 0o644)
+		}
+	}
+	e = openEngine(t, e.Store.Dir, w)
+	out, err := e.Verify(nil)
+	if text := strings.Join(out, "\n"); err != nil || !strings.Contains(text, "r.5.5.mca") || strings.Contains(text, "r.0.0.mca") || !strings.Contains(text, s.ID) {
+		t.Errorf("verify: %s %v", text, err)
+	}
+	os.WriteFile(filepath.Join(w, "region/r.5.5.mca"), nil, 0o644) // so that it cannot be stored again
+	if res, err := e.RestoreArea(s, Area{X1: 0, Z1: 0, X2: 15, Z2: 15}); err != nil || res.Chunks != 1 {
+		t.Errorf("elsewhere: %+v %v", res, err)
+	}
+	if _, err := e.RestoreArea(s, Area{X1: 2560, Z1: 2560, X2: 3071, Z2: 3071}); err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Errorf("restore of lost data: %v", err)
+	}
 }

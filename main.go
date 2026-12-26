@@ -127,7 +127,7 @@ func run(args []string) error {
 	if !ok {
 		return fmt.Errorf("unknown command %q; see chunkback help", cmd)
 	}
-	a, err := open(*conf, cmd == "run")
+	a, err := open(*conf, cmd == "run", cmd == "verify")
 	if err != nil {
 		return err
 	}
@@ -135,7 +135,7 @@ func run(args []string) error {
 	return h(a, args)
 }
 
-func open(path string, create bool) (*app, error) {
+func open(path string, create, quiet bool) (*app, error) {
 	if path == "" {
 		if _, err := os.Stat("chunkback.toml"); err == nil {
 			path = "chunkback.toml"
@@ -166,6 +166,11 @@ func open(path string, create bool) (*app, error) {
 	}
 	if a.st, err = store.Open(cfg.Repo); err != nil {
 		return nil, err
+	}
+	if !quiet {
+		for _, d := range a.st.Damaged() {
+			fmt.Fprintln(os.Stderr, "chunkback: damaged:", d+". Everything else still works; chunkback verify says what is affected.")
+		}
 	}
 	a.eng = engine.New(a.st, engine.Options{World: cfg.World, Exclude: cfg.Exclude, RCON: addr, RCONPassword: pass, Workers: cfg.Workers, Logf: logf})
 	return a, nil
@@ -617,6 +622,10 @@ func serve(a *app, _ []string) error {
 		next := time.Now().Add(every)
 		s, err := a.eng.Snapshot(engine.SnapshotOptions{Reason: "schedule", SkipUnchanged: true})
 		srv.SetError(err)
+		if sk := (*engine.Skipped)(nil); errors.As(err, &sk) {
+			logf("nothing changed on disk since the last snapshot, but %v", err)
+			err = nil
+		}
 		switch {
 		case err != nil:
 			logf("snapshot failed: %v", err)
@@ -629,7 +638,7 @@ func serve(a *app, _ []string) error {
 		if err == nil && time.Since(pruned) > 6*time.Hour {
 			pruned = time.Now()
 			if all, err := a.eng.List(); err == nil {
-				if old := a.policy.Expired(all, time.Now()); len(old) > 0 {
+				if old := a.policy.Expired(all, time.Now()); len(old) > 0 || a.st.Stats().Packs > 200 { // merges small packs too
 					if freed, err := a.eng.Remove(old); err != nil {
 						logf("cleaning up failed: %v", err)
 					} else {

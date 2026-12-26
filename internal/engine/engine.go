@@ -38,7 +38,8 @@ type Engine struct {
 	Store *store.Store
 	Opt   Options
 
-	busy sync.Mutex // one snapshot, restore or prune at a time
+	ask  func(used bool) (problem string) // asks the server to save
+	busy sync.Mutex                       // one snapshot, restore or prune at a time
 
 	metaMu sync.Mutex
 	meta   map[string]cachedMeta
@@ -63,7 +64,9 @@ func New(s *store.Store, o Options) *Engine {
 	if o.Logf == nil {
 		o.Logf = func(string, ...any) {}
 	}
-	return &Engine{Store: s, Opt: o, meta: map[string]cachedMeta{}, slotCache: map[Hash]*Slots{}, diffCache: map[[2]Hash][]Site{}}
+	e := &Engine{Store: s, Opt: o, meta: map[string]cachedMeta{}, slotCache: map[Hash]*Slots{}, diffCache: map[[2]Hash][]Site{}}
+	e.ask = e.flush
+	return e
 }
 
 // known is what the last snapshot saw in a region file. A chunk whose header
@@ -158,7 +161,14 @@ type SnapshotOptions struct {
 	Progress  func(done, total int)
 }
 
-// Snapshot records the current state of the world.
+// Skipped is returned instead of a snapshot when the world has not changed, but
+// there was a problem in finding out.
+type Skipped struct{ Problem string }
+
+func (s *Skipped) Error() string { return s.Problem }
+
+// Snapshot records the current state of the world. With SkipUnchanged it
+// returns neither a snapshot nor an error if there is nothing new.
 func (e *Engine) Snapshot(o SnapshotOptions) (*Snapshot, error) {
 	e.busy.Lock()
 	defer e.busy.Unlock()
@@ -228,7 +238,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	for _, p := range slices.Backward(all) {
 		t, err := e.TreeOf(p)
 		if err != nil {
-			s.Problems = append(s.Problems, fmt.Sprintf("snapshot %s cannot be read, so this one starts afresh: %v", p.ID, err))
+			s.Problems = append(s.Problems, fmt.Sprintf("snapshot %s %s: %v", p.ID, afreshText, err))
 			continue
 		}
 		prev = p
@@ -240,9 +250,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 		}
 		break
 	}
-	if p := e.flush(used); p != "" {
-		s.Problems = append(s.Problems, p)
-	}
+	unsaved := e.ask(used)
 	s.Time = time.Now().UTC().Truncate(time.Second)
 	if last != nil && !s.Time.After(last.Time) {
 		if last.Time.Sub(s.Time) > 10*time.Minute {
@@ -286,7 +294,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	var firstErr error
 	jobs := make(chan world.RegionFile)
 	var wg sync.WaitGroup
-	done, gone := 0, 0
+	done, gone, healed := 0, 0, 0
 	for range e.Opt.Workers {
 		wg.Add(1)
 		go func() {
@@ -318,6 +326,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 					s.Changed += res.changed
 					s.NewChunk += res.fresh
 					gone += res.gone
+					healed += res.healed
 					diffs = append(diffs, res.diffs...)
 					if res.known != nil {
 						r.Tree, r.N = res.known.Tree, res.n
@@ -369,6 +378,9 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	names := w.Names()
 	for _, pf := range files {
 		old, had := prevFile[pf.Root+"|"+pf.Rel]
+		if !e.allStored(old.Parts) {
+			healed++
+		}
 		f, content, err := e.readFile(pf, old, had && !o.Full, wr)
 		if os.IsNotExist(err) {
 			filesChanged = filesChanged || had
@@ -410,8 +422,14 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	}
 	regionsGone := len(tree.Regions) != len(prevRegion)
 	sort.Strings(s.Problems)
-	if o.SkipUnchanged && prev != nil && s.Changed+s.NewChunk+gone == 0 && !filesChanged && !regionsGone && sameProblems(s.Problems, prev.Problems) {
+	if o.SkipUnchanged && prev != nil && prev == last && s.Changed+s.NewChunk+gone+healed == 0 && !filesChanged && !regionsGone && sameProblems(s.Problems, prev.Problems) {
+		if unsaved != "" {
+			return nil, &Skipped{unsaved}
+		}
 		return nil, nil
+	}
+	if unsaved != "" {
+		s.Problems = append([]string{unsavedText + unsaved}, s.Problems...)
 	}
 	sort.Slice(tree.Regions, func(i, j int) bool { return tree.Regions[i].key() < tree.Regions[j].key() })
 	sort.Slice(tree.Files, func(i, j int) bool {
@@ -439,7 +457,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	}
 	sites, err := e.sites(diffs, s.Players)
 	if err != nil {
-		s.Problems = append(s.Problems, "could not work out what changed: "+err.Error())
+		s.Problems = append(s.Problems, sitesText+err.Error())
 	} else if len(sites) > 0 {
 		for i := range sites {
 			p, r := sites[i].Count()
@@ -462,13 +480,28 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	return s, nil
 }
 
-// goneText marks a problem that is only true for one snapshot.
-const goneText = " are gone since snapshot"
+// These mark problems that are only true for one snapshot.
+const (
+	goneText    = " are gone since snapshot"
+	unsavedText = "The world was not saved first: "
+	afreshText  = "cannot be read, so this one starts afresh"
+	againText   = "in the repository is damaged; all of it was read again"
+	sitesText   = "could not work out what changed: "
+)
+
+func passing(problem string) bool {
+	for _, t := range []string{goneText, unsavedText, afreshText, againText, sitesText} {
+		if strings.Contains(problem, t) {
+			return true
+		}
+	}
+	return false
+}
 
 func sameProblems(now, before []string) bool {
 	var b []string
 	for _, p := range before {
-		if !strings.Contains(p, goneText) {
+		if !passing(p) {
 			b = append(b, p)
 		}
 	}
@@ -537,6 +570,7 @@ type regionResult struct {
 	changed  int
 	fresh    int
 	gone     int
+	healed   int // unchanged, but the repository had lost it
 	diffs    []changed
 	problems []string
 }
@@ -555,7 +589,7 @@ func (e *Engine) readRegion(rf world.RegionFile, old Region, hadOld bool, kn *kn
 	prev := &Slots{}
 	if hadOld {
 		if prev, err = e.slots(old.Tree); err != nil {
-			res.problems = append(res.problems, fmt.Sprintf("the last version of %s in the repository is damaged; all of it was read again", name))
+			res.problems = append(res.problems, fmt.Sprintf("the last version of %s %s", name, againText))
 			prev, kn, hadOld, err = &Slots{}, nil, false, nil
 		}
 	}
@@ -679,6 +713,7 @@ func (e *Engine) readRegion(rf world.RegionFile, old Region, hadOld bool, kn *kn
 			}
 			continue
 		}
+		lost := !e.stored(prev, i)
 		cur.Time[i] = f.Head.Time(i)
 		cur.Updated[i], cur.Inhabited[i] = world.Strip(raw, doc)
 		h, err := wr.Put(raw, prev.Chunk[i])
@@ -687,6 +722,9 @@ func (e *Engine) readRegion(rf world.RegionFile, old Region, hadOld bool, kn *kn
 		}
 		cur.Chunk[i] = h
 		res.n++
+		if lost && h == prev.Chunk[i] {
+			res.healed++
+		}
 		if h == prev.Chunk[i] && (prev.Surface[i].IsZero() || e.Store.Has(prev.Surface[i])) {
 			cur.Surface[i] = prev.Surface[i]
 			continue

@@ -69,6 +69,7 @@ func terrain(names []string, idx func(i int) int) *Chunk {
 	}
 	for i := range s.Idx {
 		s.Idx[i] = uint16(idx(i))
+		s.data = append(s.data, int64(idx(i)))
 	}
 	return &Chunk{Full: true, Sections: []*Section{s}}
 }
@@ -189,4 +190,51 @@ func FuzzDecodeSurface(f *testing.F) {
 
 func terrainSurface() []byte {
 	return SurfaceOf(terrain([]string{"minecraft:air", "minecraft:stone"}, func(i int) int { return i & 1 }), true).Encode()
+}
+
+// Blocks that fall, and liquids that harden, move without anybody building.
+func TestNaturalChanges(t *testing.T) {
+	names := []string{"minecraft:air", "minecraft:stone", "minecraft:gravel", "minecraft:sand", "minecraft:water", "minecraft:lava",
+		"minecraft:obsidian", "minecraft:cobblestone", "minecraft:anvil", "minecraft:white_concrete_powder", "minecraft:oak_planks", "minecraft:white_concrete"}
+	at := func(x, y, z int) int { return y<<8 | z<<4 | x }
+	type set map[int]string
+	chunk := func(m set) *Chunk {
+		return terrain(names, func(i int) int { return max(0, slices.Index(names, m[i])) })
+	}
+	for _, c := range []struct {
+		what            string
+		old, new        set
+		placed, removed int
+	}{
+		{"gravel falls", set{at(1, 9, 1): "minecraft:gravel", at(1, 10, 1): "minecraft:gravel"}, set{at(1, 2, 1): "minecraft:gravel", at(1, 3, 1): "minecraft:gravel"}, 0, 0},
+		{"concrete powder falls into water", set{at(1, 9, 1): "minecraft:white_concrete_powder", at(1, 2, 1): "minecraft:water"}, set{at(1, 2, 1): "minecraft:white_concrete_powder"}, 0, 0},
+		{"gravel is mined", set{at(1, 9, 1): "minecraft:gravel", at(1, 10, 1): "minecraft:gravel"}, set{at(1, 2, 1): "minecraft:gravel"}, 1, 2},
+		{"gravel is carried elsewhere", set{at(1, 9, 1): "minecraft:gravel"}, set{at(2, 9, 1): "minecraft:gravel"}, 1, 1},
+		{"gravel is replaced by sand", set{at(1, 9, 1): "minecraft:gravel"}, set{at(1, 9, 1): "minecraft:sand"}, 1, 1},
+		{"a floor is dug out under gravel", set{at(1, 9, 1): "minecraft:gravel", at(1, 8, 1): "minecraft:stone"}, set{at(1, 8, 1): "minecraft:gravel"}, 0, 1},
+		{"an anvil falls", set{at(1, 9, 1): "minecraft:anvil"}, set{at(1, 2, 1): "minecraft:anvil"}, 1, 1},
+		{"sand is placed", set{}, set{at(1, 9, 1): "minecraft:sand"}, 1, 0},
+		{"lava hardens", set{1: "minecraft:lava", 2: "minecraft:lava", 3: "minecraft:lava", 4: "minecraft:water"}, set{1: "minecraft:obsidian", 2: "minecraft:cobblestone", 3: "minecraft:stone", 4: "minecraft:stone"}, 0, 0},
+		{"obsidian is mined", set{1: "minecraft:obsidian"}, set{1: "minecraft:lava"}, 0, 1},
+		{"planks in water", set{1: "minecraft:water", 2: "minecraft:lava"}, set{1: "minecraft:oak_planks", 2: "minecraft:oak_planks"}, 2, 0},
+		{"a cobblestone path in water", set{1: "minecraft:water"}, set{1: "minecraft:cobblestone"}, 1, 0},
+		{"stone in the air", set{}, set{1: "minecraft:stone"}, 1, 0},
+	} {
+		d := Compare(chunk(c.old), chunk(c.new))
+		p, r := 0, 0
+		for _, n := range d.Placed {
+			p += n
+		}
+		for _, n := range d.Removed {
+			r += n
+		}
+		if p != c.placed || r != c.removed || (d.N == 0) != (p+r == 0) {
+			t.Errorf("%s: placed %v, removed %v, n %d; want %d and %d", c.what, d.Placed, d.Removed, d.N, c.placed, c.removed)
+		}
+	}
+	// What fell must not stretch the box around what was built.
+	d := Compare(chunk(set{at(15, 9, 15): "minecraft:sand"}), chunk(set{at(15, 1, 15): "minecraft:sand", at(3, 3, 3): "minecraft:oak_planks"}))
+	if d.Min != [3]int{3, 67, 3} || d.Max != d.Min || d.N != 1 {
+		t.Errorf("%+v", d)
+	}
 }

@@ -158,6 +158,28 @@ func base(name string) string {
 	return n
 }
 
+// Falls reports whether a block drops when nothing is under it. Anvils do too,
+// but they only get into the air when somebody puts them there.
+func Falls(name string) bool {
+	switch name {
+	case "minecraft:sand", "minecraft:red_sand", "minecraft:gravel", "minecraft:suspicious_sand", "minecraft:suspicious_gravel":
+		return true
+	}
+	return strings.HasSuffix(name, "_concrete_powder")
+}
+
+// hardened reports whether a liquid turned to stone where lava and water met.
+// Water itself only ever turns into stone, so cobblestone in it was put there.
+func hardened(old, new string) bool {
+	switch old {
+	case "minecraft:lava":
+		return new == "minecraft:stone" || new == "minecraft:cobblestone" || new == "minecraft:obsidian"
+	case "minecraft:water":
+		return new == "minecraft:stone"
+	}
+	return false
+}
+
 // Kind of difference between two blocks.
 type Kind int
 
@@ -175,6 +197,8 @@ func Compare(old, new string) Kind {
 	}
 	a, b := Natural(old), Natural(new)
 	switch {
+	case hardened(old, new):
+		return Same
 	case a && b:
 		return Same
 	case a:

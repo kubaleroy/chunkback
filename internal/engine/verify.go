@@ -119,6 +119,13 @@ func (e *Engine) Verify(progress func(done, total int)) ([]string, error) {
 		}
 		out = append(out, l)
 	}
+	if len(hurt) == 0 && len(lost) == 0 && len(out) > 0 {
+		if keep, err := e.used(all); err == nil {
+			for _, p := range e.Store.Unneeded(keep) {
+				out = append(out, "no snapshot needs "+p+", so it can be deleted")
+			}
+		}
+	}
 	var unused []string
 	for h, err := range bad {
 		if !hurt[h] {

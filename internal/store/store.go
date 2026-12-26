@@ -329,7 +329,7 @@ func (s *Store) loadPack(p *pack, into map[Hash]loc) error {
 		if err := s.scan(p, found); err != nil {
 			return err
 		}
-		p.bad += fmt.Sprintf("; %d pieces of data in it can still be used", len(found))
+		p.bad += fmt.Sprintf("; %d pieces of data in it were found and can still be used", len(found))
 	}
 	for h, l := range found {
 		if _, dup := into[h]; !dup || l.kind == kindFull {
@@ -473,6 +473,29 @@ func (s *Store) saveDamaged() {
 		b.WriteString(h.String() + "\n")
 	}
 	_ = writeAtomic(s.damagedPath(), []byte(b.String()))
+}
+
+// Unneeded lists the damaged packs that hold nothing keep needs.
+func (s *Store) Unneeded(keep map[Hash]bool) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	needed := map[*pack]bool{}
+	for h := range keep {
+		for l, ok := s.index[h]; ok; l, ok = s.index[l.base] {
+			needed[l.pack] = true
+			if l.kind == kindFull {
+				break
+			}
+		}
+	}
+	var out []string
+	for _, p := range s.packs {
+		if p.bad != "" && !needed[p] {
+			out = append(out, "packs/"+p.name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (s *Store) isBad(h Hash) bool {
@@ -904,7 +927,10 @@ func (s *Store) GC(keep map[Hash]bool) (freed int64, err error) {
 	for p, st := range stats {
 		before += p.size
 		st.dead = p.size - st.live
-		if st.dead > p.size/5 || p.bad != "" {
+		if p.bad != "" { // somebody may still want to rescue what is in it
+			continue
+		}
+		if st.dead > p.size/5 {
 			rewrite[p] = true
 		} else if p.size < packTarget/4 {
 			small = append(small, p)

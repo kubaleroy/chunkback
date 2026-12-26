@@ -146,7 +146,7 @@ func (e *Engine) relist(prev, s *Snapshot) (Hash, error) {
 	if prev != nil {
 		sites, err := e.Compare(prev, s)
 		if err != nil {
-			n.Problems = append(slices.Clone(n.Problems), "could not work out what changed: "+err.Error())
+			n.Problems = append(slices.Clone(n.Problems), sitesText+err.Error())
 		}
 		if len(sites) > 0 {
 			for i := range sites {

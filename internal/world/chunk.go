@@ -222,6 +222,34 @@ func Compare(old, new *Chunk) *Diff {
 	for _, s := range new.Sections {
 		ys[s.Y] = true
 	}
+	add := func(p [3]int, k blocks.Kind, was, is string) {
+		if k != blocks.Removed {
+			d.Placed[is]++
+		}
+		if k != blocks.Placed {
+			d.Removed[was]++
+		}
+		for j, v := range p {
+			if d.N == 0 || v < d.Min[j] {
+				d.Min[j] = v
+			}
+			if d.N == 0 || v > d.Max[j] {
+				d.Max[j] = v
+			}
+		}
+		d.N++
+	}
+	// Blocks that can fall wait until their column is complete: if as many
+	// appeared as disappeared, they fell.
+	type column struct {
+		xz   int
+		name string
+	}
+	type fall struct {
+		pos  [3]int
+		kind blocks.Kind
+	}
+	falls := map[column][]fall{}
 	air := State{Name: "minecraft:air"}
 	for y := range ys {
 		a, b := old.Section(y), new.Section(y)
@@ -250,22 +278,40 @@ func Compare(old, new *Chunk) *Diff {
 			if k == blocks.Same {
 				continue
 			}
-			if k != blocks.Removed {
-				d.Placed[p.b]++
-			}
-			if k != blocks.Placed {
-				d.Removed[p.a]++
-			}
 			pos := [3]int{new.X*16 + i&15, y*16 + i>>8, new.Z*16 + i>>4&15}
-			for j, v := range pos {
-				if d.N == 0 || v < d.Min[j] {
-					d.Min[j] = v
+			if k != blocks.Placed && blocks.Falls(p.a) {
+				c := column{i & 255, p.a}
+				falls[c] = append(falls[c], fall{pos, blocks.Removed})
+				if k == blocks.Removed {
+					continue
 				}
-				if d.N == 0 || v > d.Max[j] {
-					d.Max[j] = v
-				}
+				k = blocks.Placed
 			}
-			d.N++
+			if k != blocks.Removed && blocks.Falls(p.b) {
+				c := column{i & 255, p.b}
+				falls[c] = append(falls[c], fall{pos, blocks.Placed})
+				if k == blocks.Placed {
+					continue
+				}
+				k = blocks.Removed
+			}
+			add(pos, k, p.a, p.b)
+		}
+	}
+	for c, fs := range falls {
+		balance := 0
+		for _, f := range fs {
+			if f.kind == blocks.Placed {
+				balance++
+			} else {
+				balance--
+			}
+		}
+		if balance == 0 {
+			continue
+		}
+		for _, f := range fs {
+			add(f.pos, f.kind, c.name, c.name)
 		}
 	}
 	return d
