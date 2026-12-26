@@ -92,54 +92,33 @@ func (e *Engine) Remove(remove []*Snapshot) (freed int64, err error) {
 			gone[s.ID] = true
 		}
 	}
+	type pair struct{ prev, s *Snapshot }
 	var stay []*Snapshot
+	var redo []pair // snapshots whose change list starts at one that goes away
 	var prev *Snapshot
 	lostPrev := false
-	var redo []*Snapshot
 	for _, s := range all {
 		if gone[s.ID] {
 			lostPrev = true
 			continue
 		}
 		if lostPrev {
-			// Its change list was relative to a snapshot that goes away.
-			n := *s
-			n.Sites, n.Placed, n.Removed = Hash{}, 0, 0
-			if prev != nil {
-				sites, err := e.Compare(prev, s)
-				if err != nil {
-					n.Problems = append(slices.Clone(n.Problems), "could not work out what changed: "+err.Error())
-				}
-				if len(sites) > 0 {
-					for i := range sites {
-						p, r := sites[i].Count()
-						n.Placed += p
-						n.Removed += r
-					}
-					b, _ := json.Marshal(sites)
-					w := e.Store.NewWriter()
-					if n.Sites, err = w.Put(b, Hash{}); err == nil {
-						err = w.Commit()
-					}
-					w.Abort()
-					if err != nil {
-						return 0, err
-					}
-				}
-			}
-			redo = append(redo, &n)
-			s, lostPrev = &n, false
+			redo = append(redo, pair{prev, s})
 		}
 		stay = append(stay, s)
-		prev = s
+		prev, lostPrev = s, false
 	}
 	keep, err := e.used(stay)
 	if err != nil {
 		return 0, fmt.Errorf("nothing was cleaned up: %w; see chunkback verify", err)
 	}
-	for _, s := range redo {
-		if err := e.save(s); err != nil {
-			return 0, err
+	var later []pair
+	for _, p := range redo {
+		h, err := e.relist(p.prev, p.s)
+		if err != nil {
+			later = append(later, p) // the disk may be full
+		} else if !h.IsZero() {
+			keep[h] = true
 		}
 	}
 	for id := range gone {
@@ -149,7 +128,44 @@ func (e *Engine) Remove(remove []*Snapshot) (freed int64, err error) {
 	}
 	store.SyncDir(filepath.Join(e.Store.Dir, "snapshots")) // before the data goes
 	e.dropOldTiles()
-	return e.Store.GC(keep)
+	if freed, err = e.Store.GC(keep); err != nil {
+		return freed, err
+	}
+	for _, p := range later {
+		if _, err := e.relist(p.prev, p.s); err != nil {
+			return freed, err
+		}
+	}
+	return freed, nil
+}
+
+// relist works out again what changed since prev, which may be nil.
+func (e *Engine) relist(prev, s *Snapshot) (Hash, error) {
+	n := *s
+	n.Sites, n.Placed, n.Removed = Hash{}, 0, 0
+	if prev != nil {
+		sites, err := e.Compare(prev, s)
+		if err != nil {
+			n.Problems = append(slices.Clone(n.Problems), "could not work out what changed: "+err.Error())
+		}
+		if len(sites) > 0 {
+			for i := range sites {
+				p, r := sites[i].Count()
+				n.Placed += p
+				n.Removed += r
+			}
+			b, _ := json.Marshal(sites)
+			w := e.Store.NewWriter()
+			defer w.Abort()
+			if n.Sites, err = w.Put(b, Hash{}); err != nil {
+				return Hash{}, err
+			}
+			if err := w.Commit(); err != nil {
+				return Hash{}, err
+			}
+		}
+	}
+	return n.Sites, e.save(&n)
 }
 
 // dropOldTiles removes map pictures drawn long ago. They are drawn again when

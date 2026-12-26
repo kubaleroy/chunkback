@@ -968,53 +968,75 @@ func (s *Store) GC(keep map[Hash]bool) (freed int64, err error) {
 	if err := remove(empty); err != nil {
 		return 0, err
 	}
-	w := s.NewWriter()
-	defer w.Abort()
-	var moved []*pack
-	flushed := int64(0)
-	flush := func() error {
-		w.mu.Lock()
-		err := w.finish()
-		w.mu.Unlock()
-		if err != nil {
+	gone := map[*pack]bool{}
+	rewriteAll := func(tight bool) error {
+		w := s.NewWriter()
+		defer w.Abort()
+		var moved []*pack
+		flushed := int64(0)
+		flush := func() error {
+			w.mu.Lock()
+			err := w.finish()
+			w.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			SyncDir(filepath.Join(s.Dir, "packs"))
+			if err := w.show(); err != nil { // from here on the new packs stay
+				return err
+			}
+			for _, p := range moved {
+				gone[p] = true
+			}
+			flushed = w.Bytes
+			err = remove(moved)
+			moved = nil
 			return err
 		}
-		SyncDir(filepath.Join(s.Dir, "packs"))
-		if err := w.show(); err != nil { // from here on the new packs stay
-			return err
+		for i := 0; i < len(move); {
+			p, intact := move[i].l.pack, true
+			for ; i < len(move) && move[i].l.pack == p; i++ {
+				if gone[p] {
+					continue
+				}
+				m := move[i]
+				// Check before copying: the old pack is about to be deleted.
+				if _, err := s.record(m.h, m.l); err != nil {
+					intact = false // leave this pack as it is
+					continue
+				}
+				data := make([]byte, m.l.comp)
+				if err := s.readAt(p, data, m.l.off+recHead); err != nil {
+					return err
+				}
+				if err := w.append(m.h, m.l, data); err != nil {
+					return err
+				}
+			}
+			if intact && !gone[p] {
+				moved = append(moved, p)
+			}
+			if tight || w.Bytes-flushed >= packTarget {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
 		}
-		flushed = w.Bytes
-		err = remove(moved)
-		moved = nil
-		return err
+		return flush()
 	}
-	for i := 0; i < len(move); {
-		p, intact := move[i].l.pack, true
-		for ; i < len(move) && move[i].l.pack == p; i++ {
-			m := move[i]
-			// Check before copying: the old pack is about to be deleted.
-			if _, err := s.record(m.h, m.l); err != nil {
-				intact = false // leave this pack as it is
-				continue
+	if err := rewriteAll(false); err != nil {
+		// With a full disk, one pack at a time may still work. Those with the
+		// least to copy go first.
+		sort.SliceStable(move, func(i, j int) bool {
+			a, b := move[i].l.pack, move[j].l.pack
+			if stats[a].live != stats[b].live {
+				return stats[a].live < stats[b].live
 			}
-			data := make([]byte, m.l.comp)
-			if err := s.readAt(p, data, m.l.off+recHead); err != nil {
-				return 0, err
-			}
-			if err := w.append(m.h, m.l, data); err != nil {
-				return 0, err
-			}
-		}
-		if intact {
-			moved = append(moved, p)
-		}
-		if w.Bytes-flushed >= packTarget {
-			if err := flush(); err != nil {
-				return 0, err
-			}
-		}
+			return a.name < b.name
+		})
+		return 0, rewriteAll(true)
 	}
-	return 0, flush()
+	return 0, nil
 }
 
 // Clean removes temporary files left by a crash. The caller holds the

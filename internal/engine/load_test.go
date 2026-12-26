@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -96,7 +97,9 @@ func TestServerLoad(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, p := range sn.Problems {
-			t.Errorf("snapshot %d: %s", i, p)
+			if !strings.HasPrefix(p, "the clock") { // more than one snapshot a second
+				t.Errorf("snapshot %d: %s", i, p)
+			}
 		}
 		all = append(all, taken{e, sn, a, time.Now()})
 	}
@@ -183,7 +186,7 @@ func TestServerLoad(t *testing.T) {
 	want := worldContents(t, live.Opt.World)
 	for _, e := range []*Engine{live, blind} {
 		sn := take(t, e, SnapshotOptions{})
-		if len(sn.Problems) > 0 && e == blind {
+		if len(sn.Problems) > 0 && e == blind && !hasProblem(sn, "the clock") {
 			t.Error(sn.Problems)
 		}
 		sameContents(t, contents(t, e, sn), want)

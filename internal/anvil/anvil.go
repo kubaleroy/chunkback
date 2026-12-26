@@ -285,7 +285,7 @@ func (r *File) ReadPacked(i int) (*Entry, error) {
 		return nil, nil
 	}
 	off, n := int64(loc>>8)*sector, int64(loc&0xff)*sector
-	if off < 2*sector || off+5 > r.size {
+	if off < 2*sector || n == 0 || off+5 > r.size {
 		return nil, errors.New("chunk entry points outside the file")
 	}
 	if off+n > r.size {
