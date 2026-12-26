@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -192,12 +193,28 @@ func (e *Engine) RestoreArea(src *Snapshot, a Area) (*Result, error) {
 	return res, nil
 }
 
+// Running reports whether a server has the world open. The lock on the world
+// cannot always be seen (network folders, Docker Desktop, separate machines),
+// so a server that answers on RCON counts as well.
+func (e *Engine) Running(w *world.World) (bool, error) {
+	used, err := w.InUse()
+	if used || err != nil || e.Opt.RCON == "" {
+		return used, err
+	}
+	c, err := e.Server()
+	if err == nil {
+		c.Close()
+	}
+	var ne *net.OpError // anything but a failure to connect means somebody is there
+	return !errors.As(err, &ne) || ne.Op != "dial", nil
+}
+
 func (e *Engine) mustBeClosed() error {
 	w, err := world.Open(e.Opt.World)
 	if err != nil {
 		return err
 	}
-	used, err := w.InUse()
+	used, err := e.Running(w)
 	if err != nil {
 		return err
 	}
@@ -266,7 +283,7 @@ func (e *Engine) rewrite(path string, good *Slots, pick func(i int) (bool, Hash,
 	if f != nil {
 		f.Close() // Windows cannot replace an open file
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := anvil.MkdirAll(filepath.Dir(path)); err != nil {
 		return n, notes, err
 	}
 	return n, notes, anvil.Write(path, &out)
@@ -521,7 +538,7 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 	}
 	defer done()
 	res := &Result{Before: pre.ID}
-	used, err := w.InUse()
+	used, err := e.Running(w)
 	if err != nil {
 		return nil, err
 	}

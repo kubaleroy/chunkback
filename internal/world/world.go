@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/kubaleroy/chunkback/internal/anvil"
 	"github.com/kubaleroy/chunkback/internal/nbt"
@@ -268,9 +269,20 @@ func (w *World) Names() map[string]string {
 	return out
 }
 
+// held are the session locks this process has.
+var (
+	heldMu sync.Mutex
+	held   = map[string]bool{}
+)
+
 // InUse reports whether a running game or server has the world open.
 func (w *World) InUse() (bool, error) {
 	p := filepath.Join(w.Dir, "session.lock")
+	heldMu.Lock()
+	defer heldMu.Unlock()
+	if held[p] { // by us, so by nobody else; opening the file would drop the lock
+		return false, nil
+	}
 	if _, err := os.Stat(p); os.IsNotExist(err) {
 		return false, nil
 	}
@@ -288,6 +300,13 @@ func (w *World) Hold() (release func(), err error) {
 		return nil, ErrInUse
 	}
 	p := filepath.Join(w.Dir, "session.lock")
+	heldMu.Lock()
+	defer heldMu.Unlock()
+	if held[p] {
+		return nil, ErrInUse
+	}
+	_, err = os.Stat(p)
+	fresh := os.IsNotExist(err)
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
@@ -296,7 +315,16 @@ func (w *World) Hold() (release func(), err error) {
 		f.Close()
 		return nil, ErrInUse
 	}
-	return func() { f.Close() }, nil
+	if fresh {
+		anvil.OwnLikeParent(p)
+	}
+	held[p] = true
+	return func() {
+		heldMu.Lock()
+		f.Close()
+		delete(held, p)
+		heldMu.Unlock()
+	}, nil
 }
 
 var ErrInUse = errors.New("the world is open in a running server or game")
