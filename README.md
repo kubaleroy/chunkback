@@ -183,6 +183,8 @@ In the file, `rcon.address` means `address` under `[rcon]`, and `keep.all` means
 
 With the defaults, every snapshot stays for 2 days. Older ones thin out to one an hour until they are 14 days old, one a day until 180 days, and then one a week for ever. The values are ages, so each has to be at least as long as the one before.
 
+A break of more than 7 days between two snapshots counts as 7 days, so a wrong clock or a server that was off for the summer does not cost you the history. Snapshots can then stay longer than the settings say.
+
 The newest snapshot and pinned ones are never removed. `chunkback run` cleans up every 6 hours. If you only use `chunkback snapshot`, for example from cron, run `chunkback prune` now and then.
 
 ## Who can see the map
@@ -203,6 +205,10 @@ To reach it from other devices, leave `listen` as it is and put something with H
 A plain backup is a full copy of the world folder. Chunkback stores each version of a chunk once, so a snapshot costs about as much as what changed since the last one. That is why it can take one every 10 minutes and why you can go back to one area, instead of everything.
 
 While the server runs, Chunkback asks it to save first and then reads the files without stopping it. It checks each chunk it reads and tries again if the server was just writing it. A chunk that stays unreadable keeps its last good version in the snapshot and is reported. Without RCON, a snapshot has what the server last wrote to disk, which can be some minutes old.
+
+For scale, one test world of 5.9 GB in 400 region files, on 4 cores of a 2.1 GHz Xeon that was busy with other work: the first snapshot of 300 region files took about 6 minutes, a snapshot with nothing changed 1 second, one with 316 changed chunks 2.3 seconds, `verify` 44 seconds. Memory use stayed below 450 MB.
+
+If something in the repository is damaged, `verify` says what and which snapshots it affects. Everything else stays usable, and the next snapshot stores again what was lost if the world still has it.
 
 Not included: anything outside the world folder, such as `server.properties`, plugins and mods. Symbolic links inside it are followed; after a restore of the whole world they are real folders.
 
