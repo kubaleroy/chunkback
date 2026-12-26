@@ -41,7 +41,8 @@ Usage: chunkback [-c chunkback.toml] <command>
 
   restore area <when> <dimension> <x1> <z1> <x2> <z2> [-y low:high]
   restore player <when> <name> [-everything]
-  restore world <when>            the world must be stopped; the old one is kept aside
+  restore world <when> [-newer]
+                                  the world must be stopped; the old one is kept aside
   export <when> <folder>          write the world as it was to a new folder
   repair [-n]                     replace damaged chunks with their last good version
 
@@ -55,7 +56,7 @@ Usage: chunkback [-c chunkback.toml] <command>
 
 const restoreUsage = `usage: chunkback restore area <when> <dimension> <x1> <z1> <x2> <z2> [-y low:high]
        chunkback restore player <when> <name> [-everything]
-       chunkback restore world <when>`
+       chunkback restore world <when> [-newer]`
 
 type app struct {
 	cfg    *config.Config
@@ -394,6 +395,7 @@ func restore(a *app, args []string) error {
 	args, flags := flagsLast(args)
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	y := fs.String("y", "", "height range, low:high")
+	newer := fs.Bool("newer", false, "restore a world from a newer version of Minecraft than the current world")
 	everything := fs.Bool("everything", false, "also position, health and ender chest")
 	if err := parse(fs, flags); err != nil {
 		return err
@@ -407,6 +409,13 @@ func restore(a *app, args []string) error {
 		return err
 	}
 	when := s.Time.Local().Format("Mon 2 Jan 2006 15:04")
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		for range stop {
+			fmt.Fprintln(os.Stderr, "finishing first, so that the world is not left half restored")
+		}
+	}()
 	var res *engine.Result
 	switch {
 	case args[0] == "area" && len(args) == 7:
@@ -417,6 +426,7 @@ func restore(a *app, args []string) error {
 			}
 		}
 		if *y != "" {
+			ar.Height = true
 			if _, err := fmt.Sscanf(*y, "%d:%d", &ar.Y1, &ar.Y2); err != nil {
 				return fmt.Errorf("-y wants low:high, for example -y 60:120")
 			}
@@ -426,7 +436,7 @@ func restore(a *app, args []string) error {
 		res, err = a.eng.RestorePlayer(s, args[2], *everything)
 	case args[0] == "world" && len(args) == 2:
 		var aside string
-		if res, aside, err = a.eng.RestoreWorld(s); err == nil {
+		if res, aside, err = a.eng.RestoreWorld(s, *newer); err == nil {
 			fmt.Println("The previous world is in " + aside + ". Delete it when you no longer need it.")
 		}
 	default:

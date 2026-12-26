@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -95,6 +96,8 @@ type Snapshot struct {
 	Bytes    int64          `json:"bytes"` // added to the repository
 	Millis   int64          `json:"ms"`
 	Problems []string       `json:"problems,omitempty"`
+
+	stale bool // the server did not save first
 }
 
 // Slots is the content of one region file: which chunks it has, where their
@@ -315,7 +318,23 @@ func (e *Engine) TreeOf(s *Snapshot) (*Tree, error) {
 		return nil, err
 	}
 	t := &Tree{}
-	return t, json.Unmarshal(b, t)
+	if err := json.Unmarshal(b, t); err != nil {
+		return nil, err
+	}
+	ok := func(root, dir string) bool {
+		return (root == "" || root == "_nether" || root == "_the_end") && (dir == "" || filepath.IsLocal(filepath.FromSlash(dir)))
+	}
+	for _, r := range t.Regions {
+		if !ok(r.Root, r.Dir) || !slices.Contains(world.Kinds, r.Kind) {
+			return nil, fmt.Errorf("unsafe path %q in the snapshot", r.Root+"/"+r.Dir+"/"+r.Kind)
+		}
+	}
+	for _, f := range t.Files {
+		if !ok(f.Root, f.Path) || f.Path == "" {
+			return nil, fmt.Errorf("unsafe path %q in the snapshot", f.Root+"/"+f.Path)
+		}
+	}
+	return t, nil
 }
 
 func (e *Engine) slots(h Hash) (*Slots, error) {

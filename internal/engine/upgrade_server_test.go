@@ -142,7 +142,7 @@ func TestServerUpgrade(t *testing.T) {
 	s.stop()
 
 	// The whole world, which the server then upgrades again.
-	res, aside, err := e.RestoreWorld(old)
+	res, aside, err := e.RestoreWorld(old, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestServerUpgrade(t *testing.T) {
 	s.want("data get entity Alice Inventory", "Slayer")
 	s.leave(alice)
 	s.stop()
-	if _, _, err := e.RestoreWorld(up); err != nil {
+	if _, _, err := e.RestoreWorld(up, true); err != nil {
 		t.Error("back to the upgraded world: ", err)
 	}
 	_, _ = res, aside
@@ -172,7 +172,7 @@ func TestServerUpgrade(t *testing.T) {
 	if _, err := oe.RestorePlayer(up, "Alice", true); err == nil {
 		t.Error("newer player restored into an older world")
 	}
-	if _, _, err := oe.RestoreWorld(up); err == nil {
+	if _, _, err := oe.RestoreWorld(up, false); err == nil {
 		t.Error("newer world restored over an older one")
 	}
 	log, _ := os.ReadFile(filepath.Join(s.dir, "out.log"))

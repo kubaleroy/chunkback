@@ -112,7 +112,7 @@ func TestServerSplit(t *testing.T) {
 	check("areas")
 
 	harm()
-	_, aside, err := e.RestoreWorld(good)
+	_, aside, err := e.RestoreWorld(good, false)
 	if err != nil {
 		t.Fatal(err)
 	}

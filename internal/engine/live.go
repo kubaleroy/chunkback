@@ -2,12 +2,15 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -93,6 +96,17 @@ func blockEntities(c *world.Chunk) map[[3]int]nbt.Compound {
 	return m
 }
 
+// sameContents compares block entities. The game gives a chest whose loot has
+// not been rolled yet a new seed when it places it, so that does not count.
+func sameContents(a, b nbt.Compound) bool {
+	if a["LootTable"] != nil && b["LootTable"] != nil {
+		a, b = maps.Clone(a), maps.Clone(b)
+		delete(a, "LootTableSeed")
+		delete(b, "LootTableSeed")
+	}
+	return reflect.DeepEqual(a, b)
+}
+
 type cell struct {
 	pos [3]int
 	raw any
@@ -151,7 +165,7 @@ func cells(have, want *world.Chunk, a Area) (out []cell, wet [][3]int, liquid bo
 				continue
 			}
 			hi, wi := index(hs, i), index(ws, i)
-			if hk[hi] == wk[wi] && reflect.DeepEqual(hb[p], wb[p]) {
+			if hk[hi] == wk[wi] && sameContents(hb[p], wb[p]) {
 				continue
 			}
 			raw, was, name := air, "minecraft:air", "minecraft:air"
@@ -161,14 +175,19 @@ func cells(have, want *world.Chunk, a Area) (out []cell, wet [][3]int, liquid bo
 			if hs != nil {
 				was = hs.Palette[hi].Name
 			}
-			if blocks.Compare(was, name) != blocks.Same {
-				differ++
-			}
-			liquid = liquid || flows(was) || flows(name)
-			out = append(out, cell{p, raw, wb[p]})
-			if hs != nil && isWaterlogged(hs.Palette[hi].Raw) && !isWaterlogged(raw) && !blocks.IsAir(world.StateName(raw)) {
+			soaked := hs != nil && isWaterlogged(hs.Palette[hi].Raw) && !isWaterlogged(raw) && !blocks.IsAir(world.StateName(raw))
+			if soaked {
 				wet = append(wet, p)
 			}
+			if soaked || blocks.Compare(was, name) != blocks.Same {
+				differ++
+			}
+			liquid = liquid || soaked || flows(was) || flows(name)
+			be := wb[p]
+			if be == nil && hb[p] != nil {
+				be = nbt.Compound{} // has the game empty the container first, instead of dropping what is in it
+			}
+			out = append(out, cell{p, raw, be})
 		}
 	}
 	return out, wet, liquid, differ
@@ -387,37 +406,67 @@ func airFor(c *world.Chunk) any {
 // RestoreLive puts an area back while the server is running. It writes the
 // blocks that differ into structure files and has the server place them, so
 // the server itself makes every change to its world.
-func (e *Engine) RestoreLive(src *Snapshot, a Area) (*Result, error) {
+func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 	a.normalise()
 	cx1, cz1, cx2, cz2 := a.X1>>4, a.Z1>>4, a.X2>>4, a.Z2>>4
-	if n := (cx2 - cx1 + 1) * (cz2 - cz1 + 1); n > MaxLiveChunks {
+	n := (cx2 - cx1 + 1) * (cz2 - cz1 + 1)
+	if n > MaxLiveChunks {
 		return nil, fmt.Errorf("the area is %d chunks; at most %d can be restored while the server is running", n, MaxLiveChunks)
 	}
 	c, err := e.Server()
 	if err != nil {
 		return nil, err
 	}
-	defer c.Close()
+	defer func() { c.Close() }()
 	pre, w, done, err := e.begin(src, fmt.Sprintf("%s %d, %d to %d, %d", a.Dim, a.X1, a.Z1, a.X2, a.Z2))
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	res := &Result{Before: pre.ID, Live: true}
+	if pre.stale {
+		return nil, fmt.Errorf("nothing was restored: %s", pre.Problems[0])
+	}
+	res = &Result{Before: pre.ID, Live: true}
 	jobs, missing, err := e.plan(src, pre, a, true)
 	if err != nil {
 		return nil, err
 	}
+	if missing == n {
+		return nil, fmt.Errorf("the snapshot or the world has no chunks in this area of %s", a.Dim)
+	}
 	if res.Missing = missing; missing > 0 {
-		res.Notes = append(res.Notes, "some chunks of this area do not exist in the snapshot or in the world")
+		res.Notes = append(res.Notes, "some chunks of this area do not exist in the snapshot or in the world, or were not finished in the snapshot")
 	}
 	if len(jobs) == 0 {
 		res.Notes = append(res.Notes, "nothing to do: the area already looks like that")
 		return res, nil
 	}
-	run := "r" + time.Now().UTC().Format("20060102150405")
+	run := fmt.Sprintf("r%d", time.Now().UnixNano()) // the server remembers structures by name
 	p := &placer{c: c, world: w.Dir, strict: true, run: run}
 	defer p.clean()
+
+	// undo runs a command that must not be left out, even if the connection is gone.
+	var left []string
+	undo := func(cmd string) {
+		if len(left) == 0 {
+			if _, err := c.Run(cmd); err == nil {
+				return
+			}
+			if again, err := e.Server(); err == nil {
+				c.Close()
+				c = again
+				if _, err := c.Run(cmd); err == nil {
+					return
+				}
+			}
+		}
+		left = append(left, cmd)
+	}
+	defer func() {
+		if len(left) > 0 {
+			err = fmt.Errorf("%w. If the server still runs, clean up in its console with: %s", cmp.Or(err, errors.New("the connection to the server was lost")), strings.Join(left, "; "))
+		}
+	}()
 
 	// Liquids would keep flowing into the area while the blocks go in, so time
 	// stands still for the few seconds that takes.
@@ -427,11 +476,14 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (*Result, error) {
 	}
 	if liquid {
 		if q, err := c.Run("tick query"); err == nil && !unknownCommand(q) && !strings.Contains(q, "frozen") {
+			defer undo("tick unfreeze")
 			if _, err := c.Run("tick freeze"); err != nil {
 				return res, err
 			}
-			defer c.Run("tick unfreeze")
 			now, err := e.snapshot(SnapshotOptions{transient: true})
+			if err == nil && now.stale {
+				err = errors.New(now.Problems[0])
+			}
 			if err != nil {
 				return res, err
 			}
@@ -443,17 +495,32 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (*Result, error) {
 	held := map[[2]int]bool{}
 	defer func() {
 		for h := range held {
-			c.Run(fmt.Sprintf("execute in %s run forceload remove %d %d", a.Dim, h[0]*16, h[1]*16))
+			undo(fmt.Sprintf("execute in %s run forceload remove %d %d", a.Dim, h[0]*16, h[1]*16))
 		}
 	}()
 	touched := map[[2]int]bool{}
+	var last *Snapshot
 	for pass := 1; ; pass++ {
-		for _, j := range jobs {
+		// The game also waterlogs blocks from a source next to them, which may be
+		// in another chunk. If that happened, take the water around them away
+		// while they go in.
+		var around, across []job
+		if pass > 1 {
+			if !p.strict {
+				across = acrossBorders(jobs)
+			}
+			if around, err = e.waterAround(last, a.Dim, jobs); err != nil {
+				return res, err
+			}
+		}
+		for _, j := range slices.Concat(drain(jobs, around), jobs, across, around) {
 			if err := e.placeJob(p, a.Dim, j, held); err != nil {
 				return res, fmt.Errorf("stopped after %d chunks: %w. Restore snapshot %s to undo", len(touched), err, pre.ID)
 			}
-			touched[[2]int{j.x, j.z}] = true
-			if pass == 1 {
+			if !j.extra {
+				touched[[2]int{j.x, j.z}] = true
+			}
+			if pass == 1 && !j.extra {
 				res.Blocks += len(j.cs)
 				res.Entities += len(j.ents)
 			}
@@ -461,6 +528,9 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (*Result, error) {
 		res.Chunks = len(touched)
 		// Read the world back to see whether it worked.
 		now, err := e.snapshot(SnapshotOptions{transient: true})
+		if err == nil && now.stale {
+			err = errors.New(now.Problems[0])
+		}
 		if err != nil {
 			res.Notes = append(res.Notes, "the blocks were placed, but the result could not be checked: "+err.Error())
 			return res, nil
@@ -468,6 +538,7 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (*Result, error) {
 		if jobs, _, err = e.plan(src, now, a, false); err != nil {
 			return res, err
 		}
+		last = now
 		if len(jobs) == 0 || pass == 3 {
 			for _, j := range jobs {
 				res.Differ += j.differ
@@ -491,6 +562,109 @@ type job struct {
 	ents   []entity
 	liquid bool
 	differ int // blocks that differ in more than detail
+	extra  bool
+}
+
+// acrossBorders puts neighbouring blocks of two chunks into one structure.
+// Before 1.21.5, half a bed cannot be placed while the other half is missing.
+func acrossBorders(jobs []job) (out []job) {
+	all := map[[3]int]cell{}
+	for _, j := range jobs {
+		for _, c := range j.cs {
+			all[c.pos] = c
+		}
+	}
+	for _, j := range jobs {
+		for _, d := range [][2]int{{1, 0}, {0, 1}} {
+			n := job{x: j.x, z: j.z, want: j.want, extra: true}
+			for _, c := range j.cs {
+				q := [3]int{c.pos[0] + d[0], c.pos[1], c.pos[2] + d[1]}
+				if o, ok := all[q]; ok && (q[0]>>4 != j.x || q[2]>>4 != j.z) {
+					n.cs = append(n.cs, c, o)
+				}
+			}
+			if len(n.cs) > 0 {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
+// drain replaces everything that must not stay wet, and the water around it, by air.
+func drain(jobs, around []job) (out []job) {
+	for _, j := range jobs {
+		d := job{x: j.x, z: j.z, want: j.want, extra: true}
+		for _, p := range j.wet {
+			d.cs = append(d.cs, cell{p, airFor(j.want), nbt.Compound{}})
+		}
+		if len(d.cs) > 0 {
+			out = append(out, d)
+		}
+	}
+	for _, j := range around {
+		d := job{x: j.x, z: j.z, want: j.want, extra: true}
+		for _, c := range j.cs {
+			d.cs = append(d.cs, cell{c.pos, airFor(j.want), nbt.Compound{}})
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// waterAround lists the blocks with water in them that touch a block which
+// should be dry and that stay as they are now, grouped by chunk.
+func (e *Engine) waterAround(now *Snapshot, dim string, jobs []job) (out []job, err error) {
+	seen := map[[3]int]bool{}
+	for _, j := range jobs {
+		for _, c := range j.cs {
+			seen[c.pos] = true
+		}
+	}
+	t, err := e.TreeOf(now)
+	if err != nil {
+		return nil, err
+	}
+	at := map[[2]int]int{} // index in out, one job for each chunk
+	be := map[[2]int]map[[3]int]nbt.Compound{}
+	for _, j := range jobs {
+		for _, w := range j.wet {
+			for _, d := range [][3]int{{0, 1, 0}, {0, -1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}} {
+				p := [3]int{w[0] + d[0], w[1] + d[1], w[2] + d[2]}
+				if seen[p] {
+					continue
+				}
+				seen[p] = true
+				cx, cz := p[0]>>4, p[2]>>4
+				k, ok := at[[2]int{cx, cz}]
+				if !ok {
+					sl, err := e.regionSlots(t, dim, "region", cx>>5, cz>>5)
+					if err != nil {
+						return nil, err
+					}
+					n := job{x: cx, z: cz, extra: true}
+					if i := anvil.Slot(cx, cz); sl != nil && !sl.Chunk[i].IsZero() {
+						if n.want, err = e.chunk(sl.Chunk[i]); err != nil {
+							return nil, err
+						}
+						be[[2]int{cx, cz}] = blockEntities(n.want)
+					}
+					k = len(out)
+					at[[2]int{cx, cz}] = k
+					out = append(out, n)
+				}
+				if out[k].want == nil {
+					continue
+				}
+				if s := out[k].want.Section(p[1] >> 4); s != nil {
+					if raw := s.At(p[1]&15<<8 | p[2]&15<<4 | p[0]&15).Raw; isWaterlogged(raw) {
+						out[k].cs = append(out[k].cs, cell{p, raw, be[[2]int{cx, cz}][p]})
+					}
+				}
+			}
+		}
+	}
+	return slices.DeleteFunc(out, func(j job) bool { return len(j.cs) == 0 }), nil
 }
 
 // plan compares the area in two snapshots and lists the chunks to change.
@@ -533,6 +707,10 @@ func (e *Engine) plan(src, cur *Snapshot, a Area, decorations bool) (jobs []job,
 				want, err := e.chunk(sl[0].Chunk[i])
 				if err != nil {
 					return nil, 0, err
+				}
+				if !want.Full { // it holds air where the game had not generated anything yet
+					missing++
+					continue
 				}
 				j := job{x: cx, z: cz, want: want}
 				if !same {
@@ -592,23 +770,10 @@ func (e *Engine) placeJob(p *placer, dim string, j job, held map[[2]int]bool) er
 			return err
 		}
 		if strings.Contains(out, "is not marked") {
+			held[[2]int{j.x, j.z}] = true
 			if _, err := p.c.Run(fmt.Sprintf("execute in %s run forceload add %d %d", dim, j.x*16, j.z*16)); err != nil {
 				return err
 			}
-			held[[2]int{j.x, j.z}] = true
-		}
-	}
-	if len(j.wet) > 0 {
-		dry := make([]cell, len(j.wet))
-		for i, pos := range j.wet {
-			dry[i] = cell{pos: pos, raw: airFor(j.want)}
-		}
-		f, at, err := structure(j.want.DataVersion, dry, nil)
-		if err != nil {
-			return err
-		}
-		if err := p.place(dim, f, at); err != nil {
-			return err
 		}
 	}
 	f, at, err := structure(j.want.DataVersion, j.cs, j.ents)

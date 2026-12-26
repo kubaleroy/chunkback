@@ -124,6 +124,8 @@ This gives back inventory, armour and experience. With `-everything` it also res
 
 The server has to be stopped. The current world is not deleted: its folder is renamed to `world.before-restore-<date>`. You need room for a second copy of the world. Files that `exclude` kept out of the snapshot are only in the old folder afterwards.
 
+A snapshot from a newer version of Minecraft than the current world is refused, because the older server could not load it. If the server is already the newer version, for example when you undo a restore from before an update, add `-newer`.
+
 To look at an old state without touching anything, write it to a new folder:
 
 ```sh

@@ -172,6 +172,11 @@ func (e *Engine) used(snaps []*Snapshot) (map[Hash]bool, error) {
 func (e *Engine) SetPinned(id string, pinned bool, label *string) error {
 	e.busy.Lock()
 	defer e.busy.Unlock()
+	unlock, err := e.Store.Lock(false, 30*time.Second) // or a snapshot being pruned could come back without its data
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	s, err := e.load(id)
 	if err != nil {
 		return err

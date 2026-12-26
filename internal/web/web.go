@@ -622,6 +622,10 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err)
 		return
 	}
+	if in.Snapshot == "" {
+		fail(w, 400, errors.New("no snapshot was named"))
+		return
+	}
 	x := s.find(w, in.Snapshot)
 	if x == nil {
 		return

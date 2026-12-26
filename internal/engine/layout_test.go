@@ -70,14 +70,14 @@ func TestUpdatedLayout(t *testing.T) {
 	}
 
 	os.RemoveAll(w + "_nether")
-	if _, _, err := e.RestoreWorld(old); err != nil {
+	if _, _, err := e.RestoreWorld(old, false); err != nil {
 		t.Fatal(err)
 	}
 	if !exists(w+"/region/r.0.0.mca") || !exists(w+"_nether/DIM-1/region/r.0.0.mca") || exists(w+"/dimensions") {
 		t.Error("the old world is not back as it was")
 	}
 	for _, err := range []error{
-		func() error { _, _, err := e.RestoreWorld(up); return err }(),
+		func() error { _, _, err := e.RestoreWorld(up, false); return err }(),
 		func() error { _, err := e.RestoreArea(up, Area{Dim: "nether"}); return err }(),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "newer than this world") {
