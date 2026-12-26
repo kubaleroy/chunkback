@@ -71,7 +71,11 @@ func (r *Client) send(kind int32, body string) (string, error) {
 	if len(body) > 1400 {
 		return "", errors.New("RCON: command is too long")
 	}
-	r.c.SetDeadline(time.Now().Add(5 * time.Minute))
+	wait := 5 * time.Minute
+	if kind == 3 { // logging in is instant, unless the server is paused or hangs
+		wait = 15 * time.Second
+	}
+	r.c.SetDeadline(time.Now().Add(wait))
 	id, err := r.write(kind, body)
 	if err != nil {
 		return "", err

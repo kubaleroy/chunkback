@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/kubaleroy/chunkback/internal/anvil"
 	"github.com/kubaleroy/chunkback/internal/nbt"
-	"github.com/kubaleroy/chunkback/internal/rcon"
 	"github.com/kubaleroy/chunkback/internal/world"
 )
 
@@ -205,7 +205,8 @@ func (e *Engine) Running(w *world.World) (bool, error) {
 	if err == nil {
 		c.Close()
 	}
-	return err == nil || errors.Is(err, rcon.ErrPassword), nil
+	var ne *net.OpError // anything but a failure to connect means somebody is there
+	return !errors.As(err, &ne) || ne.Op != "dial", nil
 }
 
 func (e *Engine) mustBeClosed() error {

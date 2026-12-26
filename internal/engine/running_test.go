@@ -32,6 +32,10 @@ func TestRunningWithoutLock(t *testing.T) {
 			}
 			b := make([]byte, 14+len("secret"))
 			io.ReadFull(c, b)
+			if string(b[12:18]) != "secret" {
+				c.Close()
+				continue
+			}
 			c.Write(append(append([]byte{10, 0, 0, 0}, b[4:8]...), 2, 0, 0, 0, 0, 0)) // logged in
 			c.Close()
 		}
@@ -39,6 +43,10 @@ func TestRunningWithoutLock(t *testing.T) {
 	e := New(nil, Options{World: dir, RCON: l.Addr().String(), RCONPassword: "secret"})
 	if err := e.mustBeClosed(); !errors.Is(err, world.ErrInUse) {
 		t.Errorf("with a server answering: %v", err)
+	}
+	e.Opt.RCONPassword = "wrong!!" // the login fails, but there is a server
+	if err := e.mustBeClosed(); !errors.Is(err, world.ErrInUse) {
+		t.Errorf("with a server that refuses: %v", err)
 	}
 	l.Close()
 	if err := e.mustBeClosed(); err != nil {
