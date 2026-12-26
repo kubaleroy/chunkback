@@ -506,6 +506,7 @@ func TestDecorations(t *testing.T) {
 	}
 	frame := func(id int32, x float64, item string) nbt.Compound {
 		return nbt.Compound{"id": "minecraft:item_frame", "UUID": []int32{0, 0, 0, id}, "Item": item, "Air": int16(id),
+			"Rotation": nbt.List{Type: nbt.TagFloat, Items: []any{float32(id*360 - 450), float32(0)}},
 			"Pos": nbt.List{Type: nbt.TagDouble, Items: []any{x, 64.0, 1.0}}}
 	}
 	want := chunk(frame(1, 1.5, "elytra"))

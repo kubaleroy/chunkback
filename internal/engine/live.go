@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -223,13 +224,24 @@ func (n entity) uuid() string {
 // restless are the parts of an entity that change without anybody touching it.
 var restless = []string{"UUID", "Pos", "Motion", "Air", "Fire", "OnGround", "FallDistance", "fall_distance", "PortalCooldown",
 	"TicksFrozen", "HasVisualFire", "HurtTime", "HurtByTimestamp", "DeathTime", "AbsorptionAmount", "Health", "Brain", "attributes",
-	"FallFlying", "ItemDropChance", "TileX", "TileY", "TileZ", "block_pos"}
+	"FallFlying", "ItemDropChance", "TileX", "TileY", "TileZ", "block_pos",
+	"current_impulse_context_reset_grace_time"}
 
 func (n entity) sameContents(o entity) bool {
 	a, b := maps.Clone(n.nbt), maps.Clone(o.nbt)
 	for _, k := range restless {
 		delete(a, k)
 		delete(b, k)
+	}
+	for _, c := range []nbt.Compound{a, b} { // -90 and 270 degrees are the same
+		var turn []any
+		for _, v := range c.Items("Rotation") {
+			if f, ok := nbt.Unwrap(v).(float32); ok {
+				v = math.Mod(math.Mod(float64(f), 360)+360, 360)
+			}
+			turn = append(turn, v)
+		}
+		c["Rotation"] = turn
 	}
 	return reflect.DeepEqual(a, b)
 }

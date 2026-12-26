@@ -226,7 +226,7 @@ func TestServerLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("%+v", *res)
-	if !res.Live || res.Differ > 0 {
+	if !res.Live || res.Differ > 0 || len(res.Notes) > 0 {
 		t.Errorf("result: %+v", *res)
 	}
 	s.checkBuild()
