@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/kubaleroy/chunkback/internal/anvil"
 	"github.com/kubaleroy/chunkback/internal/nbt"
+	"github.com/kubaleroy/chunkback/internal/rcon"
 	"github.com/kubaleroy/chunkback/internal/world"
 )
 
@@ -491,16 +493,83 @@ func (e *Engine) FindPlayer(s *Snapshot, who string) (world.Player, *File, error
 	if err != nil {
 		return world.Player{}, nil, err
 	}
+	var hits []world.Player
 	for _, p := range s.Players {
-		if strings.EqualFold(p.UUID, who) || p.Name != "" && strings.EqualFold(p.Name, who) {
-			for i, f := range t.Files {
-				if id, ok := world.PlayerUUID(f.Path); ok && f.Root == "" && id == p.UUID {
-					return p, &t.Files[i], nil
-				}
+		if strings.EqualFold(p.UUID, who) {
+			hits = []world.Player{p}
+			break
+		}
+		if p.Name != "" && strings.EqualFold(p.Name, who) {
+			hits = append(hits, p)
+		}
+	}
+	if len(hits) > 1 {
+		msg := fmt.Sprintf("the snapshot has %d players called %q; use the UUID instead:", len(hits), who)
+		for _, p := range hits {
+			msg += fmt.Sprintf(" %s (last saved %s)", p.UUID, time.Unix(p.Seen, 0).Format("2 Jan 2006 15:04"))
+		}
+		return world.Player{}, nil, errors.New(msg)
+	}
+	if len(hits) == 1 {
+		for i, f := range t.Files {
+			if id, ok := world.PlayerUUID(f.Path); ok && f.Root == "" && id == hits[0].UUID {
+				return hits[0], &t.Files[i], nil
 			}
 		}
 	}
 	return world.Player{}, nil, fmt.Errorf("the snapshot has no player %q", who)
+}
+
+var (
+	uuidRe   = regexp.MustCompile(`(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}`)
+	onlineRe = regexp.MustCompile(`There are (\d+)`)
+)
+
+// isOnline asks the server whether a player is on it. Plugins may replace the
+// list command or hide players, so an answer that does not add up is an error.
+func isOnline(c *rcon.Client, uuid string) (bool, error) {
+	out, err := c.Run("list uuids")
+	if err != nil {
+		return false, err
+	}
+	m, ids := onlineRe.FindStringSubmatch(out), uuidRe.FindAllString(out, -1)
+	if m == nil || m[1] != fmt.Sprint(len(ids)) { // Paper has the original under this name
+		if out, err = c.Run("minecraft:list uuids"); err != nil {
+			return false, err
+		}
+		if m, ids = onlineRe.FindStringSubmatch(out), uuidRe.FindAllString(out, -1); m == nil || m[1] != fmt.Sprint(len(ids)) {
+			return false, fmt.Errorf("the server's list of players could not be read: %q", out)
+		}
+	}
+	for _, id := range ids {
+		if strings.EqualFold(id, uuid) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// playerDir is the folder with the players' files.
+func playerDir(w *world.World) string {
+	now, old := filepath.Join(w.Dir, "players", "data"), filepath.Join(w.Dir, "playerdata")
+	if _, err := os.Stat(now); err == nil {
+		return now
+	}
+	if _, err := os.Stat(old); err != nil && newLayout(w) {
+		return now
+	}
+	return old
+}
+
+// newLayout says whether the world has the folders that came with 26.1.
+func newLayout(w *world.World) bool {
+	_, err := os.Stat(filepath.Join(w.Dir, "dimensions", "minecraft", "overworld"))
+	return err == nil
+}
+
+func isDead(c nbt.Compound) bool {
+	h, ok := c["Health"].(float32)
+	return ok && h <= 0
 }
 
 // RestorePlayer gives a player back their inventory and experience, or with
@@ -515,58 +584,69 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 	if label == "" {
 		label = p.UUID
 	}
-	pre, w, done, err := e.begin(src, "player "+label)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
-	res := &Result{Before: pre.ID}
-	used, err := w.InUse()
-	if err != nil {
-		return nil, err
-	}
-	if used {
-		res.Live = true
-		c, err := e.Server()
-		if err != nil {
-			return nil, fmt.Errorf("the server is running, and without RCON there is no way to tell whether %s is online: %w", label, err)
-		}
-		defer c.Close()
-		out, err := c.Run("list uuids")
-		if err != nil {
-			return nil, err
-		}
-		if strings.Contains(strings.ToLower(out), strings.ToLower(p.UUID)) {
-			return nil, fmt.Errorf("%s is online; they have to leave the server first", label)
-		}
-		if !strings.Contains(out, "online") {
-			return nil, fmt.Errorf("the server's list of players could not be read: %q", out)
-		}
-	}
 	b, err := e.ReadFile(f)
 	if err != nil {
 		return nil, err
 	}
 	old, err := world.ParseDat(b)
 	if err != nil {
+		return nil, fmt.Errorf("the data of %s in this snapshot is damaged: %w", label, err)
+	}
+	w, err := world.Open(e.Opt.World)
+	if err != nil {
 		return nil, err
 	}
-	dir := "playerdata"
-	if st, err := os.Stat(filepath.Join(w.Dir, "players", "data")); err == nil && st.IsDir() {
-		dir = "players/data"
+	// offline makes sure that the server will not write the file as well.
+	offline := func() (live bool, err error) {
+		if live, err = w.InUse(); err != nil || !live {
+			return live, err
+		}
+		c, err := e.Server()
+		if err != nil {
+			return true, fmt.Errorf("the world is open, and without RCON there is no way to tell whether %s is online: %w", label, err)
+		}
+		defer c.Close()
+		on, err := isOnline(c, p.UUID)
+		if err == nil && on {
+			err = fmt.Errorf("%s is online; they have to leave the server first", label)
+		}
+		return true, err
 	}
-	path := filepath.Join(w.Dir, filepath.FromSlash(dir), p.UUID+".dat")
+	if _, err := offline(); err != nil {
+		return nil, err
+	}
+	pre, w, done, err := e.begin(src, "player "+label)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	res := &Result{Before: pre.ID}
+	if res.Live, err = offline(); err != nil { // the snapshot took a while
+		return nil, err
+	}
+	if !res.Live {
+		release, err := w.Hold()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
+	path := filepath.Join(playerDir(w), p.UUID+".dat")
+	var cur nbt.Compound
+	cb, curErr := os.ReadFile(path)
+	if curErr == nil {
+		cur, curErr = world.ParseDat(cb)
+	}
 	if !everything {
-		cb, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("the player has no current data to put the inventory into: %w", err)
-		}
-		cur, err := world.ParseDat(cb)
-		if err != nil {
-			return nil, fmt.Errorf("the player's current data is damaged, so only a full restore is possible: %w", err)
-		}
-		if cur.Int("DataVersion") != old.Int("DataVersion") {
+		switch {
+		case os.IsNotExist(curErr):
+			return nil, fmt.Errorf("%s has no current data to put the inventory into; restore everything instead", label)
+		case curErr != nil:
+			return nil, fmt.Errorf("the player's current data is damaged, so only a full restore is possible: %w", curErr)
+		case cur.Int("DataVersion") != old.Int("DataVersion"):
 			return nil, errors.New("the snapshot is from another version of Minecraft, so only a full restore of the player is possible")
+		case isDead(cur):
+			return nil, fmt.Errorf("%s is dead and has not pressed Respawn yet, which would delete the inventory again; they have to join, respawn and leave first, or restore everything instead", label)
 		}
 		for _, k := range inventoryKeys {
 			delete(cur, k)
@@ -584,7 +664,31 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 		g.Close()
 		b = z.Bytes()
 	}
-	return res, anvil.WriteFileAtomic(path, b, 0o644)
+	stacks := len(old.Items("Inventory")) + len(old.Sub("equipment"))
+	what := fmt.Sprintf("%d item stacks and level %d", stacks, old.Int("XpLevel"))
+	if everything {
+		res.Notes = append(res.Notes, fmt.Sprintf("%s has everything back as it was: %s, ender chest, position, health and effects. Statistics and advancements were not changed.", label, what))
+	} else {
+		res.Notes = append(res.Notes, fmt.Sprintf("%s has %s back. Ender chest, position, health and effects were not changed.", label, what))
+	}
+	if isDead(old) {
+		res.Notes = append(res.Notes, label+" was dead at that moment, so what they carried had already been dropped. An earlier snapshot may have it.")
+	}
+	if everything && old["RootVehicle"] == nil && cur["RootVehicle"] != nil {
+		res.Notes = append(res.Notes, label+" left the server while riding, and what they rode is gone now, because it is saved with the player. Restore snapshot "+pre.ID+" to get it back.")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	if err := anvil.WriteFileAtomic(path, b, 0o644); err != nil {
+		return nil, err
+	}
+	if res.Live {
+		if _, err := offline(); err != nil {
+			return nil, fmt.Errorf("the file was restored, but the server may overwrite it (%w). Check, and restore again if needed", err)
+		}
+	}
+	return res, nil
 }
 
 // Restore puts an area back, through the running server if there is one.

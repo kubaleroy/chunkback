@@ -319,6 +319,13 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 				if n := names[strings.ToLower(id)]; n != "" {
 					p.Name = n
 				}
+				if p.Name == "" && prev != nil { // the server forgets names after a month
+					for _, q := range prev.Players {
+						if q.UUID == id {
+							p.Name = q.Name
+						}
+					}
+				}
 				s.Players = append(s.Players, p)
 			}
 		}

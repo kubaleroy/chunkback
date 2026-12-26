@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,12 +100,7 @@ func item(v any) (Item, bool) {
 		i.Slot = strconv.Itoa(n)
 	}
 	comp := c.Sub("components")
-	switch n := comp["minecraft:custom_name"].(type) {
-	case string:
-		i.Name = plainText(n)
-	case nbt.Compound:
-		i.Name = n.Str("text")
-	}
+	i.Name = plainText(comp["minecraft:custom_name"])
 	for _, k := range []string{"minecraft:enchantments", "minecraft:stored_enchantments"} {
 		en := comp.Sub(k)
 		if l := en.Sub("levels"); l != nil { // before 1.21.5
@@ -114,6 +110,20 @@ func item(v any) (Item, bool) {
 			if n, ok := nbt.Int(lvl); ok {
 				i.Enchants = append(i.Enchants, strings.TrimPrefix(id, "minecraft:")+" "+strconv.Itoa(n))
 			}
+		}
+	}
+	old := c.Sub("tag") // before 1.20.5
+	if n := old.Sub("display")["Name"]; n != nil {
+		i.Name = plainText(n)
+	}
+	for _, x := range append(old.Items("Enchantments"), old.Items("StoredEnchantments")...) {
+		if en, ok := nbt.Unwrap(x).(nbt.Compound); ok {
+			i.Enchants = append(i.Enchants, strings.TrimPrefix(en.Str("id"), "minecraft:")+" "+strconv.Itoa(en.Int("lvl")))
+		}
+	}
+	for _, x := range append(old.Sub("BlockEntityTag").Items("Items"), old.Items("Items")...) {
+		if in, ok := item(x); ok {
+			i.Contents = append(i.Contents, in)
 		}
 	}
 	sort.Strings(i.Enchants)
@@ -133,15 +143,51 @@ func item(v any) (Item, bool) {
 	return i, true
 }
 
-// plainText strips the JSON that wrapped custom names up to 1.21.4.
-func plainText(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) > 1 && s[0] == '"' && s[len(s)-1] == '"' {
-		return s[1 : len(s)-1]
-	}
-	if _, rest, ok := strings.Cut(s, `"text":"`); ok {
-		t, _, _ := strings.Cut(rest, `"`)
+// plainText reads the letters out of a text component. Up to 1.21.4 custom
+// names were JSON inside a string.
+func plainText(v any) string {
+	switch v := nbt.Unwrap(v).(type) {
+	case string:
+		var j any
+		if v != "" && strings.ContainsRune("\"{[", rune(v[0])) && json.Unmarshal([]byte(v), &j) == nil {
+			if t := jsonText(j); t != "" {
+				return t
+			}
+		}
+		return v
+	case nbt.Compound:
+		t := v.Str("text", "fallback", "translate")
+		for _, x := range v.Items("extra") {
+			t += plainText(x)
+		}
+		return t
+	case nbt.List:
+		t := ""
+		for _, x := range v.Items {
+			t += plainText(x)
+		}
 		return t
 	}
-	return s
+	return ""
+}
+
+func jsonText(v any) string {
+	switch v := v.(type) {
+	case string:
+		return v
+	case map[string]any:
+		for _, k := range []string{"text", "fallback", "translate"} {
+			if t, ok := v[k].(string); ok {
+				return t + jsonText(v["extra"])
+			}
+		}
+		return jsonText(v["extra"])
+	case []any:
+		t := ""
+		for _, x := range v {
+			t += jsonText(x)
+		}
+		return t
+	}
+	return ""
 }

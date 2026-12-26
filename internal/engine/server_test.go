@@ -33,11 +33,13 @@ type server struct {
 	cmd *exec.Cmd
 	in  io.WriteCloser
 	c   *rcon.Client
+
+	jar, java string
 }
 
-func (s *server) start() {
+func (s *server) start(args ...string) {
 	s.t.Helper()
-	cmd := exec.Command(*javaBin, "-Xmx2G", "-jar", *serverJar, "nogui")
+	cmd := exec.Command(s.java, append([]string{"-Xmx1500M", "-jar", s.jar, "nogui"}, args...)...)
 	cmd.Dir = s.dir
 	log, _ := os.OpenFile(filepath.Join(s.dir, "out.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	cmd.Stdout, cmd.Stderr = log, log
@@ -99,8 +101,8 @@ func setup(t *testing.T) (*server, *Engine) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "eula.txt"), []byte("eula=true"), 0o644)
 	os.WriteFile(filepath.Join(dir, "server.properties"), fmt.Appendf(nil,
-		"online-mode=false\nenable-rcon=true\nrcon.password=test\nrcon.port=%d\nserver-port=%d\nlevel-seed=42\nview-distance=5\npause-when-empty-seconds=0\nspawn-monsters=false\n", *portBase+1, *portBase), 0o644)
-	s := &server{t: t, dir: dir}
+		"online-mode=false\nenable-rcon=true\nrcon.password=test\nrcon.port=%d\nserver-port=%d\nlevel-seed=42\nwhite-list=false\nview-distance=5\npause-when-empty-seconds=0\nspawn-monsters=false\n", *portBase+1, *portBase), 0o644)
+	s := &server{t: t, dir: dir, jar: *serverJar, java: *javaBin}
 	s.start()
 	t.Cleanup(s.stop)
 	repo := filepath.Join(dir, "repo")
