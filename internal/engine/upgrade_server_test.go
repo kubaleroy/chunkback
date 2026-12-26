@@ -20,8 +20,8 @@ var (
 )
 
 func TestServerUpgrade(t *testing.T) {
-	if *serverJar == "" || *oldJar == "" {
-		t.Skip("needs -server-jar and -old-jar")
+	if *serverJar == "" || *oldJar == "" || *serverJar == *oldJar {
+		t.Skip("needs two versions as -server-jar and -old-jar")
 	}
 	newJar, newJava := *serverJar, *javaBin
 	*serverJar, *javaBin = *oldJar, *oldJava

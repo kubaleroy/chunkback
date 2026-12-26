@@ -361,9 +361,9 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	for _, u := range found.Unread {
 		s.Problems = append(s.Problems, fmt.Sprintf("%s could not be read, kept what the previous snapshot has of it: %v", u.Rel, reason(u.Err)))
 	}
-	have := map[string]bool{}
+	have, haveDim := map[string]bool{}, map[string]bool{}
 	for _, r := range tree.Regions {
-		have[r.key()] = true
+		have[r.key()], haveDim[r.dimKey()] = true, true
 	}
 	missing := map[string]int{}
 	for k, r := range prevRegion {
@@ -376,7 +376,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 			if r.Kind == "region" {
 				s.Chunks += r.N
 			}
-		} else if r.Kind == "region" && r.N > 0 && !e.skipAny(rel) {
+		} else if r.Kind == "region" && r.N > 0 && !haveDim[r.dimKey()] && !e.skipAny(rel) {
 			missing[r.Dim()]++
 		}
 	}

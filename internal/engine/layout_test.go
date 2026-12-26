@@ -40,7 +40,7 @@ func TestUpdatedLayout(t *testing.T) {
 	putRegion(t, w+"/dimensions/minecraft/overworld", 5141, "minecraft:stone")
 	putRegion(t, w+"/dimensions/minecraft/the_nether", 5141, "minecraft:gold_block")
 	up := shot(t, e)
-	if up.NewChunk != 0 || up.Changed != 2 || up.Placed != 4096 {
+	if up.NewChunk != 0 || up.Changed != 2 || up.Placed != 4096 || len(up.Problems) > 0 {
 		t.Errorf("%+v", *up)
 	}
 	if sites, err := e.Compare(old, up); err != nil || len(sites) != 1 || sites[0].Dim != "minecraft:the_nether" {
