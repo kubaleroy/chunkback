@@ -62,7 +62,7 @@ func (e *Engine) Verify(progress func(done, total int)) ([]string, error) {
 		t, err := e.TreeOf(s)
 		if err != nil || broken(s.Tree) {
 			hurt[s.Tree] = true
-			out = append(out, fmt.Sprintf("snapshot %s: the list of its files is damaged, so it cannot be restored", s.ID))
+			out = append(out, fmt.Sprintf("snapshot %s: the list of its files is damaged, so it cannot be restored; to give it up, delete %s", s.ID, filepath.Join("snapshots", s.ID+".json")))
 			continue
 		}
 		for _, f := range t.Files {
