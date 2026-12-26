@@ -347,5 +347,12 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if ref != nil {
 		copyOwner(tmp, ref)
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync() // so that the new name survives a power cut; not supported on Windows
+		d.Close()
+	}
+	return nil
 }

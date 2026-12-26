@@ -205,8 +205,37 @@ var decorations = map[string]bool{
 }
 
 type entity struct {
-	pos [3]float64
-	nbt nbt.Compound
+	pos     [3]float64
+	nbt     nbt.Compound
+	version int     // DataVersion
+	old     *entity // what has to go for this one
+}
+
+func (n entity) uuid() string {
+	u, _ := n.nbt["UUID"].([]int32)
+	if len(u) != 4 {
+		return ""
+	}
+	h := fmt.Sprintf("%08x%08x%08x%08x", uint32(u[0]), uint32(u[1]), uint32(u[2]), uint32(u[3]))
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
+// restless are the parts of an entity that change without anybody touching it.
+var restless = []string{"UUID", "Pos", "Motion", "Air", "Fire", "OnGround", "FallDistance", "fall_distance", "PortalCooldown",
+	"TicksFrozen", "HasVisualFire", "HurtTime", "HurtByTimestamp", "DeathTime", "AbsorptionAmount", "Health", "Brain", "attributes",
+	"FallFlying", "ItemDropChance", "TileX", "TileY", "TileZ", "block_pos"}
+
+func (n entity) sameContents(o entity) bool {
+	a, b := maps.Clone(n.nbt), maps.Clone(o.nbt)
+	for _, k := range restless {
+		delete(a, k)
+		delete(b, k)
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func (a Area) has(b [3]int) bool {
+	return b[0] >= a.X1 && b[0] <= a.X2 && b[1] >= a.Y1 && b[1] <= a.Y2 && b[2] >= a.Z1 && b[2] <= a.Z2
 }
 
 func (n entity) id() string { return withNS(n.nbt.Str("id")) }
@@ -251,7 +280,7 @@ func (e *Engine) entities(h Hash) ([]entity, error) {
 		if len(pos) != 3 || !decorations[withNS(c.Str("id"))] {
 			continue
 		}
-		n := entity{nbt: c}
+		n := entity{nbt: c, version: d.Root.Int("DataVersion")}
 		for i := range pos {
 			n.pos[i], _ = nbt.Unwrap(pos[i]).(float64)
 		}
@@ -338,6 +367,7 @@ type placer struct {
 	strict bool
 	run    string
 	n      int
+	waited time.Duration // for entities to load
 }
 
 func unknownCommand(out string) bool {
@@ -427,7 +457,7 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 		return nil, fmt.Errorf("nothing was restored: %s", pre.Problems[0])
 	}
 	res = &Result{Before: pre.ID, Live: true}
-	jobs, missing, err := e.plan(src, pre, a, true)
+	jobs, missing, err := e.plan(src, pre, a, new(int))
 	if err != nil {
 		return nil, err
 	}
@@ -443,10 +473,22 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 	}
 	run := fmt.Sprintf("r%d", time.Now().UnixNano()) // the server remembers structures by name
 	p := &placer{c: c, world: w.Dir, strict: true, run: run}
-	defer p.clean()
+	if _, err := os.Stat(e.journalPath()); err == nil {
+		return nil, errors.New("nothing was restored: an earlier restore was cut off and the server could not be cleaned up yet; see the log")
+	}
+	var left []string
+	log := &journal{path: e.journalPath(), Time: time.Now(), Area: a, From: src.ID, Before: pre.ID, Run: run}
+	if err := log.save(); err != nil {
+		return nil, fmt.Errorf("nothing was restored: %w", err)
+	}
+	defer func() {
+		p.clean()
+		if len(left) == 0 {
+			os.Remove(log.path)
+		}
+	}()
 
 	// undo runs a command that must not be left out, even if the connection is gone.
-	var left []string
 	undo := func(cmd string) {
 		if len(left) == 0 {
 			if _, err := c.Run(cmd); err == nil {
@@ -476,6 +518,10 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 	}
 	if liquid {
 		if q, err := c.Run("tick query"); err == nil && !unknownCommand(q) && !strings.Contains(q, "frozen") {
+			log.Frozen = true
+			if err := log.save(); err != nil {
+				return res, err
+			}
 			defer undo("tick unfreeze")
 			if _, err := c.Run("tick freeze"); err != nil {
 				return res, err
@@ -487,15 +533,18 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 			if err != nil {
 				return res, err
 			}
-			if jobs, _, err = e.plan(src, now, a, true); err != nil {
+			if jobs, _, err = e.plan(src, now, a, new(int)); err != nil {
 				return res, err
 			}
 		}
 	}
-	held := map[[2]int]bool{}
+	held := map[[2]int]bool{} // the chunks we looked at, and whether we keep them loaded
 	defer func() {
-		for h := range held {
-			undo(fmt.Sprintf("execute in %s run forceload remove %d %d", a.Dim, h[0]*16, h[1]*16))
+		for h, ours := range held {
+			if !ours {
+				continue
+			}
+			undo(forceload(a.Dim, "remove", h))
 		}
 	}()
 	touched := map[[2]int]bool{}
@@ -513,8 +562,12 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 				return res, err
 			}
 		}
-		for _, j := range slices.Concat(drain(jobs, around), jobs, across, around) {
-			if err := e.placeJob(p, a.Dim, j, held); err != nil {
+		all := slices.Concat(drain(jobs, around), jobs, across, around)
+		if err := p.keepLoaded(a.Dim, all, held, log); err != nil {
+			return res, fmt.Errorf("stopped after %d chunks: %w. Restore snapshot %s to undo", len(touched), err, pre.ID)
+		}
+		for _, j := range all {
+			if err := e.placeJob(p, a.Dim, j); err != nil {
 				return res, fmt.Errorf("stopped after %d chunks: %w. Restore snapshot %s to undo", len(touched), err, pre.ID)
 			}
 			if !j.extra {
@@ -535,7 +588,7 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 			res.Notes = append(res.Notes, "the blocks were placed, but the result could not be checked: "+err.Error())
 			return res, nil
 		}
-		if jobs, _, err = e.plan(src, now, a, false); err != nil {
+		if jobs, _, err = e.plan(src, now, a, nil); err != nil {
 			return res, err
 		}
 		last = now
@@ -546,6 +599,16 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
+	}
+	stuck := 0
+	if jobs, _, err = e.plan(src, last, a, &stuck); err != nil {
+		return res, err
+	}
+	for _, j := range jobs {
+		stuck += len(j.ents)
+	}
+	if stuck > 0 {
+		res.Notes = append(res.Notes, fmt.Sprintf("%d item frames, paintings, armor stands or displays still differ from the snapshot", stuck))
 	}
 	if _, err := e.snapshot(SnapshotOptions{Reason: "after-restore", Label: "After restoring from " + src.Time.Local().Format("2 Jan 2006 15:04")}); err != nil {
 		res.Notes = append(res.Notes, "no snapshot could be taken afterwards: "+err.Error())
@@ -668,7 +731,9 @@ func (e *Engine) waterAround(now *Snapshot, dim string, jobs []job) (out []job, 
 }
 
 // plan compares the area in two snapshots and lists the chunks to change.
-func (e *Engine) plan(src, cur *Snapshot, a Area, decorations bool) (jobs []job, missing int, err error) {
+// Decorations are left out if stuck is nil; otherwise it is raised by the
+// number of those that differ but cannot be put back.
+func (e *Engine) plan(src, cur *Snapshot, a Area, stuck *int) (jobs []job, missing int, err error) {
 	st, err := e.TreeOf(src)
 	if err != nil {
 		return nil, 0, err
@@ -676,6 +741,13 @@ func (e *Engine) plan(src, cur *Snapshot, a Area, decorations bool) (jobs []job,
 	ct, err := e.TreeOf(cur)
 	if err != nil {
 		return nil, 0, err
+	}
+	decorations := stuck != nil
+	var now map[string]entity
+	if decorations {
+		if now, err = e.nearby(ct, a); err != nil {
+			return nil, 0, err
+		}
 	}
 	for rx := a.X1 >> 9; rx <= a.X2>>9; rx++ {
 		for rz := a.Z1 >> 9; rz <= a.Z2>>9; rz++ {
@@ -721,9 +793,11 @@ func (e *Engine) plan(src, cur *Snapshot, a Area, decorations bool) (jobs []job,
 					j.cs, j.wet, j.liquid, j.differ = cells(have, want, a)
 				}
 				if decorations {
-					if j.ents, err = e.missingDecorations(sl[2].Chunk[i], sl[3].Chunk[i], a); err != nil {
+					n := 0
+					if j.ents, n, err = e.missingDecorations(sl[2].Chunk[i], sl[3].Chunk[i], a, now); err != nil {
 						return nil, 0, err
 					}
+					*stuck += n
 				}
 				if len(j.cs)+len(j.ents) > 0 {
 					jobs = append(jobs, j)
@@ -734,49 +808,171 @@ func (e *Engine) plan(src, cur *Snapshot, a Area, decorations bool) (jobs []job,
 	return jobs, missing, nil
 }
 
-func (e *Engine) missingDecorations(want, have Hash, a Area) ([]entity, error) {
-	we, err := e.entities(want)
-	if err != nil {
-		return nil, err
-	}
-	he, err := e.entities(have)
-	if err != nil {
-		return nil, err
-	}
-	spot := func(n entity) string { return fmt.Sprint(n.id(), n.block(), n.nbt["Facing"], n.nbt["facing"]) }
-	there := map[string]int{}
-	for _, n := range he {
-		there[spot(n)]++
-	}
-	var out []entity
-	for _, n := range we {
-		b := n.block()
-		if b[0] < a.X1 || b[0] > a.X2 || b[1] < a.Y1 || b[1] > a.Y2 || b[2] < a.Z1 || b[2] > a.Z2 {
-			continue
+// nearby returns the decorations in and around an area by UUID, to notice those that moved.
+func (e *Engine) nearby(t *Tree, a Area) (map[string]entity, error) {
+	const more = 2
+	out := map[string]entity{}
+	x1, z1, x2, z2 := a.X1>>4-more, a.Z1>>4-more, a.X2>>4+more, a.Z2>>4+more
+	for rx := x1 >> 5; rx <= x2>>5; rx++ {
+		for rz := z1 >> 5; rz <= z2>>5; rz++ {
+			sl, err := e.regionSlots(t, a.Dim, "entities", rx, rz)
+			if err != nil {
+				return nil, err
+			}
+			for i := range anvil.Slots {
+				cx, cz := rx*32+i&31, rz*32+i>>5
+				if sl == nil || cx < x1 || cx > x2 || cz < z1 || cz > z2 {
+					continue
+				}
+				l, err := e.entities(sl.Chunk[i])
+				if err != nil {
+					return nil, err
+				}
+				for _, n := range l {
+					if u := n.uuid(); u != "" {
+						out[u] = n
+					}
+				}
+			}
 		}
-		if there[spot(n)] > 0 {
-			there[spot(n)]--
-			continue
-		}
-		out = append(out, n)
 	}
 	return out, nil
 }
 
-func (e *Engine) placeJob(p *placer, dim string, j job, held map[[2]int]bool) error {
-	if !held[[2]int{j.x, j.z}] {
-		out, err := p.c.Run(fmt.Sprintf("execute in %s run forceload query %d %d", dim, j.x*16, j.z*16))
+// missingDecorations lists the decorations to put back in a chunk. One that is
+// still there with other contents, or was moved, is replaced: for that it has
+// to be in the area, too. stuck counts those that have to stay as they are.
+func (e *Engine) missingDecorations(want, have Hash, a Area, now map[string]entity) (out []entity, stuck int, err error) {
+	we, err := e.entities(want)
+	if err != nil {
+		return nil, 0, err
+	}
+	he, err := e.entities(have)
+	if err != nil {
+		return nil, 0, err
+	}
+	spot := func(n entity) string { return fmt.Sprint(n.id(), n.block(), n.nbt["Facing"], n.nbt["facing"]) }
+	known := map[string]bool{} // still the same ones as in the snapshot
+	for _, n := range we {
+		if u := n.uuid(); u != "" {
+			known[u] = true
+		}
+	}
+	there := map[string][]entity{} // others in the same spots, put there by hand or by a restore
+	for _, n := range he {
+		if !known[n.uuid()] {
+			there[spot(n)] = append(there[spot(n)], n)
+		}
+	}
+	for _, n := range we {
+		if !a.has(n.block()) {
+			continue
+		}
+		old, ok := now[n.uuid()]
+		if !ok {
+			l := there[spot(n)]
+			if len(l) == 0 {
+				out = append(out, n)
+				continue
+			}
+			k := max(0, slices.IndexFunc(l, n.sameContents)) // an equal one if there is one
+			old = l[k]
+			there[spot(n)] = slices.Delete(l, k, k+1)
+		}
+		switch {
+		case spot(n) == spot(old) && (n.version != old.version || n.sameContents(old)):
+			// Fine, or not comparable across versions.
+		case !a.has(old.block()) || old.uuid() == "" || n.nbt["Passengers"] != nil || old.nbt["Passengers"] != nil:
+			stuck++
+		default:
+			n.old = &old
+			out = append(out, n)
+		}
+	}
+	return out, stuck, nil
+}
+
+// keepLoaded keeps the chunks of all jobs loaded, after noting down which ones it adds.
+func (p *placer) keepLoaded(dim string, jobs []job, held map[[2]int]bool, log *journal) error {
+	var add [][2]int
+	look := func(c [2]int) error {
+		if _, ok := held[c]; ok {
+			return nil
+		}
+		out, err := p.c.Run(forceload(dim, "query", c))
 		if err != nil {
 			return err
 		}
+		held[c] = false
 		if strings.Contains(out, "is not marked") {
-			held[[2]int{j.x, j.z}] = true
-			if _, err := p.c.Run(fmt.Sprintf("execute in %s run forceload add %d %d", dim, j.x*16, j.z*16)); err != nil {
-				return err
+			add = append(add, c)
+		}
+		return nil
+	}
+	for _, j := range jobs {
+		if err := look([2]int{j.x, j.z}); err != nil {
+			return err
+		}
+		for _, n := range j.ents {
+			if n.old != nil {
+				b := n.old.block()
+				if err := look([2]int{b[0] >> 4, b[2] >> 4}); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	f, at, err := structure(j.want.DataVersion, j.cs, j.ents)
+	if len(add) == 0 {
+		return nil
+	}
+	log.Forced = append(log.Forced, add...)
+	if err := log.save(); err != nil {
+		return err
+	}
+	for _, c := range add {
+		held[c] = true
+		if _, err := p.c.Run(forceload(dim, "add", c)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// remove takes an entity away without drops. It reports false if the server
+// does not know it, which can also mean that it has not loaded it yet.
+func (p *placer) remove(n *entity) (bool, error) {
+	for {
+		out, err := p.c.Run("kill " + n.uuid())
+		if err != nil {
+			return false, err
+		}
+		if strings.Contains(out, "Killed") {
+			return true, nil
+		}
+		if p.waited >= 5*time.Second {
+			return false, nil
+		}
+		time.Sleep(100 * time.Millisecond)
+		p.waited += 100 * time.Millisecond
+	}
+}
+
+func (e *Engine) placeJob(p *placer, dim string, j job) error {
+	var ents []entity
+	for _, n := range j.ents {
+		if n.old != nil {
+			if gone, err := p.remove(n.old); err != nil {
+				return err
+			} else if !gone { // placing it anyway could make two of it
+				continue
+			}
+		}
+		ents = append(ents, n)
+	}
+	if len(j.cs)+len(ents) == 0 {
+		return nil
+	}
+	f, at, err := structure(j.want.DataVersion, j.cs, ents)
 	if err != nil {
 		return err
 	}
@@ -788,7 +984,8 @@ func (p *placer) clean() {
 	base := filepath.Join(p.world, "generated", "chunkback")
 	for _, f := range []string{"structures", "structure"} {
 		m, _ := filepath.Glob(filepath.Join(base, f, p.run+"-*.nbt"))
-		for _, x := range m {
+		half, _ := filepath.Glob(filepath.Join(base, f, ".chunkback-*.tmp")) // killed while writing one
+		for _, x := range append(m, half...) {
 			os.Remove(x)
 		}
 		os.Remove(filepath.Join(base, f))

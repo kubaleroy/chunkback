@@ -466,6 +466,7 @@ func TestServerEdges(t *testing.T) {
 	if m, _ := filepath.Glob(filepath.Join(e.Opt.World, "generated", "*")); len(m) > 0 {
 		t.Error("left files behind: ", m)
 	}
+	s.decorations(e)
 	// Outside the world border.
 	s.run("worldborder set 16", "forceload add 160 160", "setblock 161 -60 161 tnt", "forceload remove all")
 	restore(Area{X1: 160, Z1: 160, X2: 165, Z2: 165})
@@ -475,4 +476,126 @@ func TestServerEdges(t *testing.T) {
 func withDim(a Area) string {
 	a.normalise()
 	return a.Dim
+}
+
+// Decorations that are still there, but not as they were.
+func (s *server) decorations(e *Engine) {
+	t := s.t
+	t.Helper()
+	long := strings.Repeat("x", 900)
+	s.run("forceload add 160 160 207 191", "fill 160 -40 160 175 -40 175 stone",
+		"summon item_frame 161 -39 161 {Facing:1b,Tags:[\"stolen\"],Item:{id:\"minecraft:diamond\",count:1,components:{\"minecraft:custom_data\":{a:\""+long+"\"}}}}",
+		"data modify entity @e[tag=stolen,limit=1] Item.components.minecraft:custom_data.b set value \""+long+"\"",
+		"summon item_frame 163 -39 161 {Facing:1b,Tags:[\"empty\"]}",
+		"summon item_frame 165 -39 161 {Facing:1b,Tags:[\"same\"],Item:{id:\"minecraft:clock\",count:1}}",
+		"summon armor_stand 161 -39 165 {Tags:[\"robbed\"],equipment:{head:{id:\"minecraft:diamond_helmet\",count:1}}}",
+		"summon armor_stand 163 -39 165 {Tags:[\"moved\"],equipment:{head:{id:\"minecraft:gold_block\",count:1}}}",
+		"summon armor_stand 165 -39 165 {Tags:[\"away\"],NoGravity:1b}",
+		"summon text_display 167 -39 165 {Tags:[\"text\"],text:\"hello\"}",
+		"summon item_display 169 -39 165 {Tags:[\"item\"],item:{id:\"minecraft:tnt\",count:1}}")
+	time.Sleep(2 * time.Second)
+	good := snap(t, e)
+	uuid := s.run("data get entity @e[tag=same,limit=1] UUID")
+	s.run("data remove entity @e[tag=stolen,limit=1] Item", "data modify entity @e[tag=empty,limit=1] Item set value {id:\"minecraft:dirt\",count:1}",
+		"data remove entity @e[tag=robbed,limit=1] equipment", "tp @e[tag=moved] 170 -39 170", "tp @e[tag=away] 193 -39 165",
+		"data modify entity @e[tag=text,limit=1] text set value \"bye\"", "data modify entity @e[tag=item,limit=1] item.id set value \"minecraft:dirt\"", "kill @e[type=item]")
+	s.run("save-all flush", "forceload remove all")
+	time.Sleep(3 * time.Second)
+	res, err := e.Restore(good, Area{X1: 160, Z1: 160, X2: 175, Z2: 175, Y1: -40, Y2: -30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%+v", *res)
+	if len(res.Notes) != 1 || !strings.HasPrefix(res.Notes[0], "1 item frames") {
+		t.Errorf("the one that is away is not reported: %v", res.Notes)
+	}
+	s.run("forceload add 160 160 207 191")
+	time.Sleep(2 * time.Second)
+	for _, tag := range []string{"stolen", "empty", "same", "robbed", "moved", "away", "text", "item"} {
+		s.want("execute if entity @e[tag="+tag+"]", "ount: 1")
+	}
+	if n := len(s.run("data get entity @e[tag=stolen,limit=1] Item")); n < 1800 {
+		t.Error("the stolen item is not complete: ", n)
+	}
+	if o, _ := s.c.Run("data get entity @e[tag=empty,limit=1] Item"); strings.Contains(o, "dirt") {
+		t.Error(o)
+	}
+	s.want("data get entity @e[tag=robbed,limit=1] equipment", "diamond_helmet")
+	s.want("execute positioned 163 -39 165 if entity @e[tag=moved,distance=..1]", "ount: 1")
+	s.want("data get entity @e[tag=text,limit=1] text", "hello")
+	s.want("data get entity @e[tag=item,limit=1] item", "tnt")
+	s.want("data get entity @e[tag=same,limit=1] UUID", uuid)
+	if o := s.run("execute if entity @e[type=item]"); !strings.Contains(o, "failed") {
+		t.Error("items on the floor: ", o)
+	}
+	s.run("forceload remove all")
+}
+
+// The process is killed in the middle of a restore, and the next one cleans up.
+func TestServerKilled(t *testing.T) {
+	area := Area{X2: 255, Z2: 255, Y1: 100, Y2: 110}
+	if dir := os.Getenv("CHUNKBACK_TEST_KILL"); dir != "" { // the process that gets killed
+		st, err := store.Open(filepath.Join(dir, "repo"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := New(st, Options{World: filepath.Join(dir, "world"), RCON: fmt.Sprintf("127.0.0.1:%d", *portBase+1), RCONPassword: "test"})
+		good, err := e.Find(os.Getenv("CHUNKBACK_TEST_SNAP"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = e.Restore(good, area)
+		t.Fatal("not killed: ", err)
+	}
+	s, e := setup(t)
+	s.run("forceload add 0 0 255 255", "forceload add 2000 2000")
+	time.Sleep(3 * time.Second)
+	good := snap(t, e)
+	for x := 0; x < 256; x += 64 {
+		for z := 0; z < 256; z += 64 {
+			s.run(fmt.Sprintf("fill %d 100 %d %d 104 %d water", x, z, x+63, z+63))
+		}
+	}
+	s.run("forceload remove 0 0 255 255", "forceload add 32 32")
+	c := exec.Command(os.Args[0], "-test.run", "^TestServerKilled$", "-port", fmt.Sprint(*portBase))
+	c.Env = append(os.Environ(), "CHUNKBACK_TEST_KILL="+s.dir, "CHUNKBACK_TEST_SNAP="+good.ID)
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; ; i++ {
+		if m, _ := filepath.Glob(filepath.Join(e.Opt.World, "generated/chunkback/structure/*-20.nbt")); len(m) > 0 {
+			break
+		}
+		if i > 1200 {
+			t.Fatal("the restore did not get going")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.Process.Kill()
+	c.Wait()
+	s.want("tick query", "frozen")
+	if o := s.run("forceload query"); !strings.Contains(o, "256") && !strings.Contains(o, "257") {
+		t.Error("expected chunks to be kept loaded: ", o)
+	}
+	var logged []string
+	e.Opt.Logf = func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }
+	snap(t, e)
+	t.Log(logged)
+	if len(logged) != 1 || !strings.Contains(logged[0], "0, 0 to 255, 255") {
+		t.Error("not reported")
+	}
+	s.want("tick query", "running normally")
+	s.want("forceload query", "2 force loaded chunks")
+	if _, err := os.Stat(filepath.Join(e.Opt.World, "generated")); err == nil {
+		t.Error("structure files are still there")
+	}
+	if _, err := os.Stat(e.journalPath()); err == nil {
+		t.Error("the journal is still there")
+	}
+	if res, err := e.Restore(good, area); err != nil || res.Differ > 0 {
+		t.Errorf("again: %+v %v", res, err)
+	}
+	if _, err := os.Stat(e.journalPath()); err == nil {
+		t.Error("the journal is still there after a restore")
+	}
 }

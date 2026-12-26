@@ -44,6 +44,8 @@ type Engine struct {
 	slotMu    sync.Mutex
 	slotCache map[Hash]*Slots
 
+	warned bool // about a cut-off restore; guarded by busy
+
 	diffMu    sync.Mutex
 	diffCache map[[2]Hash][]Site
 }
@@ -151,6 +153,7 @@ func (e *Engine) Snapshot(o SnapshotOptions) (*Snapshot, error) {
 		return nil, err
 	}
 	defer unlock()
+	e.cleanUp()
 	return e.snapshot(o)
 }
 

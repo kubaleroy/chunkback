@@ -83,6 +83,7 @@ func (e *Engine) begin(src *Snapshot, what string) (pre *Snapshot, w *world.Worl
 		return nil, nil, nil, err
 	}
 	done = func() { unlock(); e.busy.Unlock() }
+	e.cleanUp()
 	fail := func(err error) (*Snapshot, *world.World, func(), error) {
 		done()
 		return nil, nil, nil, err

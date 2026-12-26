@@ -107,12 +107,12 @@ How this works depends on whether the server is running. Chunkback finds out by 
 | Who writes the world | The server, on Chunkback's command | Chunkback, into the region files |
 | What is replaced | Exactly the box, with `-y low:high` also a height range | Whole chunks (16 by 16 blocks) that touch the box, at full height |
 | Blocks, contents of chests, signs | yes | yes |
-| Item frames, paintings, armor stands, displays | Missing ones are put back. Ones added since stay | yes |
+| Item frames, paintings, armor stands, displays | Missing, emptied, changed or moved ones are put back. Ones added since stay, and so does one that was moved out of the box, which is reported | yes |
 | **Mobs, animals, villagers, dropped items, minecarts, boats** | **no** | yes |
 | Biomes | no | yes |
 | Size limit | 1024 chunks at a time | none |
 
-While the server runs, Chunkback keeps the chunks loaded while it works. If water, lava or fire is involved, it also freezes game time with `/tick freeze` until it is done, on versions that have that command. Afterwards it reads the area back and tells you if blocks still differ.
+While the server runs, Chunkback keeps the chunks loaded while it works. If water, lava or fire is involved, it also freezes game time with `/tick freeze` until it is done, on versions that have that command. Afterwards it reads the area back and tells you if blocks or decorations still differ. If Chunkback itself is killed half way, the game may stay frozen: the next snapshot or restore, which includes starting `chunkback run`, sets that right and says in the log which area may be half restored.
 
 Both ways leave a chunk alone if the snapshot does not have it. Neither takes items away from players: if somebody emptied a chest and you restore the chest, the items exist twice.
 

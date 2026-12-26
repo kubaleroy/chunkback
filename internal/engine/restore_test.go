@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -441,5 +442,100 @@ func TestLiveStopsIfTheServerCannotSave(t *testing.T) {
 	}
 	if len(sent) > 0 {
 		t.Error("changed the world anyway: ", sent)
+	}
+}
+
+func TestCleanUpAfterCutOffRestore(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	f.snap()
+	left := f.path("generated/chunkback/structure/r1-1.nbt")
+	os.MkdirAll(filepath.Dir(left), 0o755)
+	os.WriteFile(left, nil, 0o644)
+	os.WriteFile(filepath.Join(filepath.Dir(left), ".chunkback-1.tmp"), nil, 0o644)
+	j := journal{path: f.e.journalPath(), Area: Area{Dim: "minecraft:the_end"}, Before: "20260101-000000", Run: "r1", Frozen: true, Forced: [][2]int{{1, -2}}}
+	if err := j.save(); err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	f.e.Opt.Logf = func(s string, a ...any) { logged = append(logged, fmt.Sprintf(s, a...)) }
+	f.e.Opt.RCON = "127.0.0.1:1" // not running
+	f.snap()
+	f.snap()
+	if _, err := os.Stat(j.path); err != nil || len(logged) != 1 {
+		t.Error("gave up before the server was back: ", err, logged)
+	}
+	var sent []string
+	f.e.Opt.RCON = fakeConsole(t, func(cmd string) (string, bool) { sent = append(sent, cmd); return "ok", true })
+	f.snap()
+	if got := strings.Join(sent, "; "); got != "tick unfreeze; execute in minecraft:the_end run forceload remove 16 -32" {
+		t.Error("sent ", got)
+	}
+	if _, err := os.Stat(j.path); err == nil {
+		t.Error("the journal is still there")
+	}
+	if _, err := os.Stat(f.path("generated")); err == nil {
+		t.Error("the structure files are still there")
+	}
+	if len(logged) != 2 || !strings.Contains(logged[1], "20260101-000000") {
+		t.Error(logged)
+	}
+	f.snap()
+	if len(sent) != 2 {
+		t.Error("cleaned up twice")
+	}
+}
+
+func TestDecorations(t *testing.T) {
+	f := newFake(t)
+	chunk := func(es ...nbt.Compound) Hash {
+		l := nbt.List{Type: nbt.TagCompound}
+		for _, e := range es {
+			l.Items = append(l.Items, e)
+		}
+		b, err := nbt.Encode(nbt.Compound{"DataVersion": int32(1), "Entities": l})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := f.e.Store.NewWriter()
+		h, _ := w.Put(b, Hash{})
+		if err := w.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	frame := func(id int32, x float64, item string) nbt.Compound {
+		return nbt.Compound{"id": "minecraft:item_frame", "UUID": []int32{0, 0, 0, id}, "Item": item, "Air": int16(id),
+			"Pos": nbt.List{Type: nbt.TagDouble, Items: []any{x, 64.0, 1.0}}}
+	}
+	want := chunk(frame(1, 1.5, "elytra"))
+	for _, c := range []struct {
+		name  string
+		have  nbt.Compound
+		kill  string // the one to replace
+		out   int
+		stuck int
+	}{
+		{"untouched", frame(1, 1.5, "elytra"), "", 0, 0},
+		{"stolen", frame(1, 1.5, ""), "00000000-0000-0000-0000-000000000001", 1, 0},
+		{"moved", frame(1, 3.5, "elytra"), "00000000-0000-0000-0000-000000000001", 1, 0},
+		{"moved out of the area", frame(1, 9.5, "elytra"), "", 0, 1},
+		{"gone", frame(2, 3.5, "elytra"), "", 1, 0},
+		{"restored before", frame(2, 1.5, "elytra"), "", 0, 0},
+		{"another one in its place", frame(2, 1.5, "dirt"), "00000000-0000-0000-0000-000000000002", 1, 0},
+	} {
+		h := chunk(c.have)
+		l, err := f.e.entities(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, stuck, err := f.e.missingDecorations(want, h, Area{X2: 7, Z2: 15, Y2: 100}, map[string]entity{l[0].uuid(): l[0]})
+		kill := ""
+		if len(out) > 0 && out[0].old != nil {
+			kill = out[0].old.uuid()
+		}
+		if err != nil || len(out) != c.out || stuck != c.stuck || kill != c.kill {
+			t.Errorf("%s: %d to place, %d stuck, replaces %q, %v", c.name, len(out), stuck, kill, err)
+		}
 	}
 }
