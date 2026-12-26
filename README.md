@@ -6,6 +6,8 @@ It is a single program that runs next to the server. It is not a mod or a plugin
 
 ![The map with the time slider](docs/map.png)
 
+The same map on a phone: [docs/phone.png](docs/phone.png)
+
 ## Before you start
 
 - Only **Java Edition** worlds in the **Anvil** format (`.mca` files). Bedrock Edition does not work.
