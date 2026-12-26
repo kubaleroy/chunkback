@@ -1,0 +1,609 @@
+package engine
+
+import (
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/kubaleroy/chunkback/internal/anvil"
+	"github.com/kubaleroy/chunkback/internal/blocks"
+	"github.com/kubaleroy/chunkback/internal/nbt"
+	"github.com/kubaleroy/chunkback/internal/rcon"
+	"github.com/kubaleroy/chunkback/internal/world"
+)
+
+// MaxLiveChunks limits a restore into a running server, which has to load
+// every chunk.
+const MaxLiveChunks = 1024
+
+// stateKey spells a block state the same way whichever format it is stored in.
+func stateKey(raw any) string {
+	v := nbt.Unwrap(raw)
+	c, ok := v.(nbt.Compound)
+	if !ok {
+		return world.StateName(raw)
+	}
+	props := c.Sub("Properties", "properties")
+	keys := make([]string, 0, len(props))
+	for k := range props {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(world.StateName(raw))
+	for _, k := range keys {
+		fmt.Fprintf(&b, ",%s=%v", k, props[k])
+	}
+	return b.String()
+}
+
+func property(raw any, name string) string {
+	if c, ok := nbt.Unwrap(raw).(nbt.Compound); ok {
+		if p := c.Sub("Properties", "properties"); p != nil {
+			return p.Str(name)
+		}
+	}
+	return ""
+}
+
+func isWaterlogged(raw any) bool {
+	return blocks.IsWater(world.StateName(raw)) || property(raw, "waterlogged") == "true"
+}
+
+func blockEntities(c *world.Chunk) map[[3]int]nbt.Compound {
+	m := map[[3]int]nbt.Compound{}
+	for _, b := range c.BlockEntities {
+		n := nbt.Compound{}
+		for k, v := range b {
+			switch k {
+			case "x", "y", "z", "keepPacked":
+			default:
+				n[k] = v
+			}
+		}
+		m[[3]int{b.Int("x"), b.Int("y"), b.Int("z")}] = n
+	}
+	return m
+}
+
+type cell struct {
+	pos [3]int
+	raw any
+	be  nbt.Compound
+}
+
+// cells lists the blocks in the area where want differs from have. wet are the
+// ones that would wrongly keep the water that is there now.
+//
+// liquid says whether water, lava or fire is among what has to go or come.
+// differ leaves out what grows, melts or flows and may have moved on by itself.
+func cells(have, want *world.Chunk, a Area) (out []cell, wet [][3]int, liquid bool, differ int) {
+	air := airFor(want)
+	hb, wb := blockEntities(have), blockEntities(want)
+	ys := map[int]bool{}
+	for _, s := range have.Sections {
+		ys[s.Y] = true
+	}
+	for _, s := range want.Sections {
+		ys[s.Y] = true
+	}
+	order := make([]int, 0, len(ys))
+	for y := range ys {
+		order = append(order, y)
+	}
+	sort.Ints(order)
+	keys := func(s *world.Section) []string {
+		if s == nil {
+			return []string{stateKey("minecraft:air")}
+		}
+		k := make([]string, len(s.Palette))
+		for i := range s.Palette {
+			k[i] = stateKey(s.Palette[i].Raw)
+		}
+		return k
+	}
+	index := func(s *world.Section, i int) int {
+		if s == nil || s.Idx == nil {
+			return 0
+		}
+		return int(s.Idx[i])
+	}
+	for _, sy := range order {
+		if sy*16+15 < a.Y1 || sy*16 > a.Y2 {
+			continue
+		}
+		hs, ws := have.Section(sy), want.Section(sy)
+		hk, wk := keys(hs), keys(ws)
+		for i := range 4096 {
+			p := [3]int{want.X*16 + i&15, sy*16 + i>>8, want.Z*16 + i>>4&15}
+			if p[0] < a.X1 || p[0] > a.X2 || p[1] < a.Y1 || p[1] > a.Y2 || p[2] < a.Z1 || p[2] > a.Z2 {
+				continue
+			}
+			hi, wi := index(hs, i), index(ws, i)
+			if hk[hi] == wk[wi] && reflect.DeepEqual(hb[p], wb[p]) {
+				continue
+			}
+			raw, was, name := air, "minecraft:air", "minecraft:air"
+			if ws != nil {
+				raw, name = ws.Palette[wi].Raw, ws.Palette[wi].Name
+			}
+			if hs != nil {
+				was = hs.Palette[hi].Name
+			}
+			if blocks.Compare(was, name) != blocks.Same {
+				differ++
+			}
+			liquid = liquid || flows(was) || flows(name)
+			out = append(out, cell{p, raw, wb[p]})
+			if hs != nil && isWaterlogged(hs.Palette[hi].Raw) && !isWaterlogged(raw) && !blocks.IsAir(world.StateName(raw)) {
+				wet = append(wet, p)
+			}
+		}
+	}
+	return out, wet, liquid, differ
+}
+
+func flows(name string) bool {
+	return name == "minecraft:water" || name == "minecraft:lava" || name == "minecraft:fire"
+}
+
+// decorations are entities that are part of a build and stay where they are put.
+var decorations = map[string]bool{
+	"minecraft:item_frame": true, "minecraft:glow_item_frame": true, "minecraft:painting": true,
+	"minecraft:armor_stand": true, "minecraft:leash_knot": true, "minecraft:text_display": true,
+	"minecraft:block_display": true, "minecraft:item_display": true, "minecraft:mannequin": true,
+}
+
+type entity struct {
+	pos [3]float64
+	nbt nbt.Compound
+}
+
+func (n entity) id() string { return withNS(n.nbt.Str("id")) }
+
+func withNS(s string) string {
+	if !strings.Contains(s, ":") {
+		return "minecraft:" + s
+	}
+	return s
+}
+
+func (n entity) block() [3]int {
+	var b [3]int
+	for i, v := range n.pos {
+		b[i] = int(v)
+		if v < float64(b[i]) {
+			b[i]--
+		}
+	}
+	return b
+}
+
+func (e *Engine) entities(h Hash) ([]entity, error) {
+	if h.IsZero() {
+		return nil, nil
+	}
+	b, err := e.Store.Get(h)
+	if err != nil {
+		return nil, err
+	}
+	d, err := nbt.Decode(b)
+	if err != nil {
+		return nil, err
+	}
+	var out []entity
+	for _, it := range d.Root.Items("Entities", "entities") {
+		c, ok := nbt.Unwrap(it).(nbt.Compound)
+		if !ok {
+			continue
+		}
+		pos := c.Items("Pos", "pos")
+		if len(pos) != 3 || !decorations[withNS(c.Str("id"))] {
+			continue
+		}
+		n := entity{nbt: c}
+		for i := range pos {
+			n.pos[i], _ = nbt.Unwrap(pos[i]).(float64)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// structure builds a structure file. Only the listed cells are placed; the
+// game leaves everything else in the box alone.
+func structure(dataVersion int, cs []cell, ents []entity) (file []byte, origin [3]int, err error) {
+	lo, hi := [3]int{1 << 30, 1 << 30, 1 << 30}, [3]int{-1 << 30, -1 << 30, -1 << 30}
+	grow := func(p [3]int) {
+		for i, v := range p {
+			lo[i], hi[i] = min(lo[i], v), max(hi[i], v)
+		}
+	}
+	for _, c := range cs {
+		grow(c.pos)
+	}
+	for _, n := range ents {
+		grow(n.block())
+	}
+	ints := func(v ...int) nbt.List {
+		l := nbt.List{Type: nbt.TagInt}
+		for _, x := range v {
+			l.Items = append(l.Items, int32(x))
+		}
+		return l
+	}
+	ids := map[string]int32{}
+	var pal []any
+	bl := nbt.List{Type: nbt.TagCompound}
+	for _, c := range cs {
+		k := stateKey(c.raw)
+		id, ok := ids[k]
+		if !ok {
+			id = int32(len(pal))
+			ids[k] = id
+			pal = append(pal, nbt.Unwrap(c.raw))
+		}
+		b := nbt.Compound{"pos": ints(c.pos[0]-lo[0], c.pos[1]-lo[1], c.pos[2]-lo[2]), "state": id}
+		if c.be != nil {
+			b["nbt"] = c.be
+		}
+		bl.Items = append(bl.Items, b)
+	}
+	// Chunks shorten states without properties to a plain string from 26.4 on.
+	// Structure files do not, but do use the new key names.
+	pl := nbt.List{Type: nbt.TagCompound}
+	for _, p := range pal {
+		if s, ok := p.(string); ok {
+			p = nbt.Compound{"id": s}
+		}
+		pl.Items = append(pl.Items, p)
+	}
+	el := nbt.List{Type: nbt.TagCompound}
+	for _, n := range ents {
+		b := n.block()
+		el.Items = append(el.Items, nbt.Compound{
+			"pos":      nbt.List{Type: nbt.TagDouble, Items: []any{n.pos[0] - float64(lo[0]), n.pos[1] - float64(lo[1]), n.pos[2] - float64(lo[2])}},
+			"blockPos": ints(b[0]-lo[0], b[1]-lo[1], b[2]-lo[2]),
+			"nbt":      n.nbt,
+		})
+	}
+	raw, err := nbt.Encode(nbt.Compound{
+		"DataVersion": int32(dataVersion),
+		"size":        ints(hi[0]-lo[0]+1, hi[1]-lo[1]+1, hi[2]-lo[2]+1),
+		"palette":     pl, "blocks": bl, "entities": el,
+	})
+	if err != nil {
+		return nil, lo, err
+	}
+	var z bytes.Buffer
+	g := gzip.NewWriter(&z)
+	g.Write(raw)
+	g.Close()
+	return z.Bytes(), lo, nil
+}
+
+type placer struct {
+	c      *rcon.Client
+	world  string
+	strict bool
+	run    string
+	n      int
+}
+
+func unknownCommand(out string) bool {
+	return strings.Contains(out, "<--[HERE]") || strings.Contains(out, "Unknown or incomplete")
+}
+
+// place loads a structure into the world and waits for the chunk if needed.
+func (p *placer) place(dim string, file []byte, at [3]int) error {
+	p.n++
+	name := fmt.Sprintf("%s-%d", p.run, p.n)
+	base := filepath.Join(p.world, "generated", "chunkback")
+	for _, f := range []string{"structures", "structure"} { // the folder's name depends on the version
+		dir := filepath.Join(base, f)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		if err := anvil.WriteFileAtomic(filepath.Join(dir, name+".nbt"), file, 0o644); err != nil {
+			return err
+		}
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		cmd := fmt.Sprintf("execute in %s run place template chunkback:%s %d %d %d none none 1.0 0", dim, name, at[0], at[1], at[2])
+		if p.strict {
+			cmd += " strict"
+		}
+		out, err := p.c.Run(cmd)
+		if err != nil {
+			return err
+		}
+		low := strings.ToLower(out)
+		switch {
+		case strings.Contains(low, "loaded template") || strings.Contains(low, "generated"):
+			return nil
+		case strings.Contains(low, "not loaded") && time.Now().Before(deadline):
+			time.Sleep(200 * time.Millisecond)
+			continue
+		case p.strict && unknownCommand(out): // before 1.21.5
+			p.strict = false
+			continue
+		case unknownCommand(out):
+			return errors.New("the server has no /place template command (it came with Minecraft 1.19); stop the server and restore then")
+		}
+		return fmt.Errorf("the server refused: %s", out)
+	}
+}
+
+// airFor spells air the way the game version that wrote c does: 26.4 shortened
+// block states without properties from {Name: ...} to a plain string.
+func airFor(c *world.Chunk) any {
+	for _, s := range c.Sections {
+		for _, p := range s.Palette {
+			switch v := nbt.Unwrap(p.Raw).(type) {
+			case string:
+				return "minecraft:air"
+			case nbt.Compound:
+				if v.Str("Name") != "" {
+					return nbt.Compound{"Name": "minecraft:air"}
+				}
+			}
+		}
+	}
+	return "minecraft:air"
+}
+
+// RestoreLive puts an area back while the server is running. It writes the
+// blocks that differ into structure files and has the server place them, so
+// the server itself makes every change to its world.
+func (e *Engine) RestoreLive(src *Snapshot, a Area) (*Result, error) {
+	a.normalise()
+	cx1, cz1, cx2, cz2 := a.X1>>4, a.Z1>>4, a.X2>>4, a.Z2>>4
+	if n := (cx2 - cx1 + 1) * (cz2 - cz1 + 1); n > MaxLiveChunks {
+		return nil, fmt.Errorf("the area is %d chunks; at most %d can be restored while the server is running", n, MaxLiveChunks)
+	}
+	c, err := e.Server()
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	pre, w, done, err := e.begin(src, fmt.Sprintf("%s %d, %d to %d, %d", a.Dim, a.X1, a.Z1, a.X2, a.Z2))
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	res := &Result{Before: pre.ID, Live: true}
+	jobs, missing, err := e.plan(src, pre, a, true)
+	if err != nil {
+		return nil, err
+	}
+	if res.Missing = missing; missing > 0 {
+		res.Notes = append(res.Notes, "some chunks of this area do not exist in the snapshot or in the world")
+	}
+	if len(jobs) == 0 {
+		res.Notes = append(res.Notes, "nothing to do: the area already looks like that")
+		return res, nil
+	}
+	run := "r" + time.Now().UTC().Format("20060102150405")
+	p := &placer{c: c, world: w.Dir, strict: true, run: run}
+	defer p.clean()
+
+	// Liquids would keep flowing into the area while the blocks go in, so time
+	// stands still for the few seconds that takes.
+	liquid := false
+	for _, j := range jobs {
+		liquid = liquid || j.liquid
+	}
+	if liquid {
+		if q, err := c.Run("tick query"); err == nil && !unknownCommand(q) && !strings.Contains(q, "frozen") {
+			if _, err := c.Run("tick freeze"); err != nil {
+				return res, err
+			}
+			defer c.Run("tick unfreeze")
+			now, err := e.snapshot(SnapshotOptions{transient: true})
+			if err != nil {
+				return res, err
+			}
+			if jobs, _, err = e.plan(src, now, a, true); err != nil {
+				return res, err
+			}
+		}
+	}
+	held := map[[2]int]bool{}
+	defer func() {
+		for h := range held {
+			c.Run(fmt.Sprintf("execute in %s run forceload remove %d %d", a.Dim, h[0]*16, h[1]*16))
+		}
+	}()
+	touched := map[[2]int]bool{}
+	for pass := 1; ; pass++ {
+		for _, j := range jobs {
+			if err := e.placeJob(p, a.Dim, j, held); err != nil {
+				return res, fmt.Errorf("stopped after %d chunks: %w. Restore snapshot %s to undo", len(touched), err, pre.ID)
+			}
+			touched[[2]int{j.x, j.z}] = true
+			if pass == 1 {
+				res.Blocks += len(j.cs)
+				res.Entities += len(j.ents)
+			}
+		}
+		res.Chunks = len(touched)
+		// Read the world back to see whether it worked.
+		now, err := e.snapshot(SnapshotOptions{transient: true})
+		if err != nil {
+			res.Notes = append(res.Notes, "the blocks were placed, but the result could not be checked: "+err.Error())
+			return res, nil
+		}
+		if jobs, _, err = e.plan(src, now, a, false); err != nil {
+			return res, err
+		}
+		if len(jobs) == 0 || pass == 3 {
+			for _, j := range jobs {
+				res.Differ += j.differ
+			}
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if _, err := e.snapshot(SnapshotOptions{Reason: "after-restore", Label: "After restoring from " + src.Time.Local().Format("2 Jan 2006 15:04")}); err != nil {
+		res.Notes = append(res.Notes, "no snapshot could be taken afterwards: "+err.Error())
+	}
+	return res, nil
+}
+
+// job is the work to do in one chunk.
+type job struct {
+	x, z   int
+	want   *world.Chunk
+	cs     []cell
+	wet    [][3]int
+	ents   []entity
+	liquid bool
+	differ int // blocks that differ in more than detail
+}
+
+// plan compares the area in two snapshots and lists the chunks to change.
+func (e *Engine) plan(src, cur *Snapshot, a Area, decorations bool) (jobs []job, missing int, err error) {
+	st, err := e.TreeOf(src)
+	if err != nil {
+		return nil, 0, err
+	}
+	ct, err := e.TreeOf(cur)
+	if err != nil {
+		return nil, 0, err
+	}
+	for rx := a.X1 >> 9; rx <= a.X2>>9; rx++ {
+		for rz := a.Z1 >> 9; rz <= a.Z2>>9; rz++ {
+			var sl [4]*Slots // terrain and entities, wanted and current
+			for i, q := range []struct {
+				t    *Tree
+				kind string
+			}{{st, "region"}, {ct, "region"}, {st, "entities"}, {ct, "entities"}} {
+				if sl[i], err = e.regionSlots(q.t, a.Dim, q.kind, rx, rz); err != nil {
+					return nil, 0, err
+				}
+				if sl[i] == nil {
+					sl[i] = &Slots{}
+				}
+			}
+			for i := range anvil.Slots {
+				cx, cz := rx*32+i&31, rz*32+i>>5
+				if cx < a.X1>>4 || cx > a.X2>>4 || cz < a.Z1>>4 || cz > a.Z2>>4 {
+					continue
+				}
+				if sl[0].Chunk[i].IsZero() || sl[1].Chunk[i].IsZero() {
+					missing++
+					continue
+				}
+				same := sl[0].Chunk[i] == sl[1].Chunk[i]
+				if same && (!decorations || sl[2].Chunk[i] == sl[3].Chunk[i]) {
+					continue
+				}
+				want, err := e.chunk(sl[0].Chunk[i])
+				if err != nil {
+					return nil, 0, err
+				}
+				j := job{x: cx, z: cz, want: want}
+				if !same {
+					have, err := e.chunk(sl[1].Chunk[i])
+					if err != nil {
+						return nil, 0, err
+					}
+					j.cs, j.wet, j.liquid, j.differ = cells(have, want, a)
+				}
+				if decorations {
+					if j.ents, err = e.missingDecorations(sl[2].Chunk[i], sl[3].Chunk[i], a); err != nil {
+						return nil, 0, err
+					}
+				}
+				if len(j.cs)+len(j.ents) > 0 {
+					jobs = append(jobs, j)
+				}
+			}
+		}
+	}
+	return jobs, missing, nil
+}
+
+func (e *Engine) missingDecorations(want, have Hash, a Area) ([]entity, error) {
+	we, err := e.entities(want)
+	if err != nil {
+		return nil, err
+	}
+	he, err := e.entities(have)
+	if err != nil {
+		return nil, err
+	}
+	spot := func(n entity) string { return fmt.Sprint(n.id(), n.block(), n.nbt["Facing"], n.nbt["facing"]) }
+	there := map[string]int{}
+	for _, n := range he {
+		there[spot(n)]++
+	}
+	var out []entity
+	for _, n := range we {
+		b := n.block()
+		if b[0] < a.X1 || b[0] > a.X2 || b[1] < a.Y1 || b[1] > a.Y2 || b[2] < a.Z1 || b[2] > a.Z2 {
+			continue
+		}
+		if there[spot(n)] > 0 {
+			there[spot(n)]--
+			continue
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func (e *Engine) placeJob(p *placer, dim string, j job, held map[[2]int]bool) error {
+	if !held[[2]int{j.x, j.z}] {
+		out, err := p.c.Run(fmt.Sprintf("execute in %s run forceload query %d %d", dim, j.x*16, j.z*16))
+		if err != nil {
+			return err
+		}
+		if strings.Contains(out, "is not marked") {
+			if _, err := p.c.Run(fmt.Sprintf("execute in %s run forceload add %d %d", dim, j.x*16, j.z*16)); err != nil {
+				return err
+			}
+			held[[2]int{j.x, j.z}] = true
+		}
+	}
+	if len(j.wet) > 0 {
+		dry := make([]cell, len(j.wet))
+		for i, pos := range j.wet {
+			dry[i] = cell{pos: pos, raw: airFor(j.want)}
+		}
+		f, at, err := structure(j.want.DataVersion, dry, nil)
+		if err != nil {
+			return err
+		}
+		if err := p.place(dim, f, at); err != nil {
+			return err
+		}
+	}
+	f, at, err := structure(j.want.DataVersion, j.cs, j.ents)
+	if err != nil {
+		return err
+	}
+	return p.place(dim, f, at)
+}
+
+// clean removes the structure files, and their folders if nothing else is there.
+func (p *placer) clean() {
+	base := filepath.Join(p.world, "generated", "chunkback")
+	for _, f := range []string{"structures", "structure"} {
+		m, _ := filepath.Glob(filepath.Join(base, f, p.run+"-*.nbt"))
+		for _, x := range m {
+			os.Remove(x)
+		}
+		os.Remove(filepath.Join(base, f))
+	}
+	os.Remove(base)
+	os.Remove(filepath.Dir(base))
+}
