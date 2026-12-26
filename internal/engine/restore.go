@@ -88,10 +88,19 @@ func (e *Engine) begin(src *Snapshot, what string) (pre *Snapshot, w *world.Worl
 	if pre, err = e.snapshot(SnapshotOptions{Reason: "before-restore", Label: label}); err != nil {
 		return fail(fmt.Errorf("nothing was restored, because the current state could not be saved first: %w", err))
 	}
-	if src != nil && src.World.DataVersion > pre.World.DataVersion && pre.World.DataVersion != 0 {
-		return fail(fmt.Errorf("the snapshot is from Minecraft %s, newer than this world (%s); the game cannot load that", src.World.Version, pre.World.Version))
+	if src != nil {
+		if err := tooNew(src, pre); err != nil {
+			return fail(err)
+		}
 	}
 	return pre, w, done, nil
+}
+
+func tooNew(src, now *Snapshot) error {
+	if src.World.DataVersion > now.World.DataVersion && now.World.DataVersion != 0 {
+		return fmt.Errorf("the snapshot is from Minecraft %s, newer than this world (%s); the game cannot load that", src.World.Version, now.World.Version)
+	}
+	return nil
 }
 
 // RestoreArea puts whole chunks back by rewriting region files. The world must
@@ -155,6 +164,9 @@ func (e *Engine) RestoreArea(src *Snapshot, a Area) (*Result, error) {
 			if r.Dim() == a.Dim && !found {
 				root, dir, found = r.Root, r.Dir, true
 			}
+		}
+		if t == pt && !found && newLayout(w) {
+			root, dir, found = "", "dimensions/"+strings.Replace(a.Dim, ":", "/", 1), true
 		}
 	}
 	for _, kind := range world.Kinds {
@@ -431,6 +443,9 @@ func (e *Engine) RestoreWorld(src *Snapshot) (*Result, string, error) {
 		return nil, "", err
 	}
 	defer done()
+	if err := tooNew(src, pre); err != nil {
+		return nil, "", fmt.Errorf("%w. If the server has been updated, export the snapshot to a new folder and use that", err)
+	}
 	stamp := time.Now().Format("20060102-150405")
 	fresh, aside := w.Dir+".chunkback-new-"+stamp, w.Dir+".before-restore-"+stamp
 	clean := func() {

@@ -37,6 +37,9 @@ func (r Region) key() string {
 	return fmt.Sprintf("%s|%s|%s|%d|%d", r.Root, r.Dir, r.Kind, r.X, r.Z)
 }
 
+// dimKey is the same wherever a version of the game keeps the dimension.
+func (r Region) dimKey() string { return fmt.Sprintf("%s|%s|%d|%d", r.Dim(), r.Kind, r.X, r.Z) }
+
 // File is any other file in a snapshot, stored in one or more parts.
 type File struct {
 	Root  string `json:"r,omitempty"`

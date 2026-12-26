@@ -201,6 +201,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	}
 	var prev *Snapshot
 	prevRegion, prevFile := map[string]Region{}, map[string]File{}
+	prevDim := map[string]Region{} // updating a world to 26.1 moves its folders
 	if len(all) > 0 {
 		prev = all[len(all)-1]
 		t, err := e.TreeOf(prev)
@@ -209,6 +210,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 		}
 		for _, r := range t.Regions {
 			prevRegion[r.key()] = r
+			prevDim[r.dimKey()] = r
 		}
 		for _, f := range t.Files {
 			prevFile[f.Root+"|"+f.Path] = f
@@ -246,6 +248,9 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 			for rf := range jobs {
 				r := Region{Root: rf.Root, Dir: rf.Dir, Kind: rf.Kind, X: rf.X, Z: rf.Z}
 				old, hadOld := prevRegion[r.key()]
+				if !hadOld {
+					old, hadOld = prevDim[r.dimKey()]
+				}
 				kn := state[r.key()]
 				if o.Full || !hadOld || kn == nil || kn.Tree != old.Tree {
 					kn = nil

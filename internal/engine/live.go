@@ -44,13 +44,33 @@ func stateKey(raw any) string {
 	return b.String()
 }
 
-func property(raw any, name string) string {
+// fullKey is stateKey with the properties that 26.4 leaves out because they
+// have their default value, to compare with chunks from older versions.
+func fullKey(raw any) string {
+	name := world.StateName(raw)
+	def := blocks.Defaults(name)
+	if len(def) == 0 {
+		return stateKey(raw)
+	}
+	props := nbt.Compound{}
+	for k, v := range def {
+		props[k] = v
+	}
 	if c, ok := nbt.Unwrap(raw).(nbt.Compound); ok {
-		if p := c.Sub("Properties", "properties"); p != nil {
-			return p.Str(name)
+		for k, v := range c.Sub("Properties", "properties") {
+			props[k] = v
 		}
 	}
-	return ""
+	return stateKey(nbt.Compound{"Name": name, "Properties": props})
+}
+
+func property(raw any, name string) string {
+	if c, ok := nbt.Unwrap(raw).(nbt.Compound); ok {
+		if v := c.Sub("Properties", "properties").Str(name); v != "" {
+			return v
+		}
+	}
+	return blocks.Defaults(world.StateName(raw))[name]
 }
 
 func isWaterlogged(raw any) bool {
@@ -99,13 +119,17 @@ func cells(have, want *world.Chunk, a Area) (out []cell, wet [][3]int, liquid bo
 		order = append(order, y)
 	}
 	sort.Ints(order)
+	key := stateKey
+	if have.DataVersion != want.DataVersion {
+		key = fullKey
+	}
 	keys := func(s *world.Section) []string {
 		if s == nil {
 			return []string{stateKey("minecraft:air")}
 		}
 		k := make([]string, len(s.Palette))
 		for i := range s.Palette {
-			k[i] = stateKey(s.Palette[i].Raw)
+			k[i] = key(s.Palette[i].Raw)
 		}
 		return k
 	}
