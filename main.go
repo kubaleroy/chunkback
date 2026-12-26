@@ -111,7 +111,7 @@ func run(args []string) error {
 		return nil
 	case "version":
 		v := version
-		if b, ok := debug.ReadBuildInfo(); ok && v == "dev" && b.Main.Version != "" {
+		if b, ok := debug.ReadBuildInfo(); ok && v == "dev" && b.Main.Version != "" && b.Main.Version != "(devel)" {
 			v = b.Main.Version
 		}
 		fmt.Println("chunkback", v)
