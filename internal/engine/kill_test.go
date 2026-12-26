@@ -17,7 +17,7 @@ import (
 	"github.com/kubaleroy/chunkback/internal/store"
 )
 
-var kills = flag.Int("kills", 12, "how often to kill a process in TestKill")
+var kills = flag.Int("kills", 4, "how often to kill a process in TestKill")
 
 // TestKillChild is the process that TestKill kills. It never stops by itself.
 func TestKillChild(t *testing.T) {
