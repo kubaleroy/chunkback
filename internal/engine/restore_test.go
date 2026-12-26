@@ -281,6 +281,8 @@ func TestSnapshotPathsStayInside(t *testing.T) {
 	}
 }
 
+var saveAnswer = "Saving the game (this may take a moment!)Saved the game"
+
 // console is a stand-in for a server's RCON. answer returns false to hang up.
 func console(t *testing.T, answer func(cmd string) (string, bool)) string {
 	t.Helper()
@@ -309,7 +311,9 @@ func console(t *testing.T, answer func(cmd string) (string, bool)) string {
 					kind, out, ok := uint32(2), "", true
 					if b[4] == 2 {
 						kind = 0
-						if out, ok = answer(string(b[8 : len(b)-2])); !ok {
+						if cmd := string(b[8 : len(b)-2]); strings.HasPrefix(cmd, "save-all") {
+							out = saveAnswer
+						} else if out, ok = answer(cmd); !ok {
 							return
 						}
 					}
@@ -354,8 +358,9 @@ func TestLiveCleansUpAfterLostConnection(t *testing.T) {
 		}
 		return "ok", true
 	})
-	if _, err := f.e.RestoreLive(good, Area{X1: 16, Z1: 16, X2: 31, Z2: 31}); err == nil {
-		t.Error("no error")
+	_, err := f.e.RestoreLive(good, Area{X1: 16, Z1: 16, X2: 31, Z2: 31})
+	if err == nil || !strings.Contains(err.Error(), "stopped after 0 chunks") {
+		t.Error("no error, or the wrong one: ", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -379,7 +384,9 @@ func TestLiveLeavesUnfinishedChunks(t *testing.T) {
 		placed = placed || strings.Contains(cmd, "place template")
 		return "Loaded template", true
 	})
-	f.e.RestoreLive(good, Area{X1: 16, Z1: 16, X2: 31, Z2: 31})
+	if _, err := f.e.RestoreLive(good, Area{X1: 16, Z1: 16, X2: 31, Z2: 31}); err == nil || !strings.Contains(err.Error(), "has no chunks") {
+		t.Error(err)
+	}
 	if placed {
 		t.Error("finished terrain was replaced by an unfinished chunk")
 	}
@@ -390,8 +397,8 @@ func TestLiveUnknownDimension(t *testing.T) {
 	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
 	good := f.snap()
 	f.e.Opt.RCON = console(t, func(string) (string, bool) { return "ok", true })
-	if res, err := f.e.RestoreLive(good, Area{Dim: "overwrold", X2: 31, Z2: 31}); err == nil {
-		t.Errorf("a dimension that does not exist is fine: %v", res.Notes)
+	if res, err := f.e.RestoreLive(good, Area{Dim: "overwrold", X2: 31, Z2: 31}); err == nil || !strings.Contains(err.Error(), "has no chunks") {
+		t.Errorf("a dimension that does not exist is fine: %+v, %v", res, err)
 	}
 }
 
@@ -415,5 +422,24 @@ func TestLiveOldServers(t *testing.T) {
 	}
 	if len(cs) != 256 {
 		t.Error(len(cs))
+	}
+}
+
+// Without a save, the safety snapshot lacks what was built since the last one.
+func TestLiveStopsIfTheServerCannotSave(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	good := f.snap()
+	f.put(r00, "full", "minecraft:tnt", [2]int{1, 1})
+	old := saveAnswer
+	defer func() { saveAnswer = old }()
+	saveAnswer = "Saving the game (this may take a moment!)Unable to save the game (is there enough disk space?)"
+	var sent []string
+	f.e.Opt.RCON = console(t, func(cmd string) (string, bool) { sent = append(sent, cmd); return "Loaded template", true })
+	if _, err := f.e.RestoreLive(good, Area{X1: 16, Z1: 16, X2: 31, Z2: 31}); err == nil || !strings.Contains(err.Error(), "nothing was restored") {
+		t.Error("no error, or the wrong one: ", err)
+	}
+	if len(sent) > 0 {
+		t.Error("changed the world anyway: ", sent)
 	}
 }
