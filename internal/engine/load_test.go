@@ -102,6 +102,7 @@ func TestServerLoad(t *testing.T) {
 			}
 		}
 		all = append(all, taken{e, sn, a, time.Now()})
+		time.Sleep(time.Duration(i%7) * 100 * time.Millisecond)
 	}
 	close(stop)
 	wg.Wait()

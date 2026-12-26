@@ -594,8 +594,6 @@ func (e *Engine) readRegion(rf world.RegionFile, old Region, hadOld bool, kn *kn
 	if kn != nil && kn.Head == f.Head && (kn.Mod != k.Mod || kn.Size != k.Size) {
 		kn = nil // somebody other than the game wrote to it
 	}
-	// Reading again only helps if a server is writing to the file.
-	live = live && time.Since(f.ModTime()) < 30*time.Second
 	waits, complaints := 25, 0
 	complain := func(msg string) {
 		if complaints++; complaints <= maxProblems {
@@ -624,6 +622,14 @@ func (e *Engine) readRegion(rf world.RegionFile, old Region, hadOld bool, kn *kn
 		for try := range readTries {
 			if try > 0 { // the server may be in the middle of writing it
 				if !live || waits == 0 {
+					break
+				}
+				why := cerr
+				if cerr = f.Reload(); cerr != nil {
+					continue
+				}
+				if time.Since(f.ModTime()) > 30*time.Second {
+					cerr = why // nobody is writing, so it will not get better
 					break
 				}
 				waits--
