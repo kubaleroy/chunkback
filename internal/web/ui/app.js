@@ -66,7 +66,7 @@ function dialog(...kids) {
   d.replaceChildren(...kids.flat().filter(Boolean));
   d.querySelector("h2").id = "dialog-title";
   if (!d.open) d.showModal();
-  (d.querySelector("[data-focus], input, button") ?? d).focus();
+  (d.querySelector("[data-focus]") ?? d.querySelector("input, button") ?? d).focus();
   return d;
 }
 const closeDialog = () => $("dialog").open && $("dialog").close();
@@ -913,7 +913,7 @@ async function loadState() {
   let st;
   try { st = await api(`api/state?tag=${S.tag}`); }
   catch (e) { S.offline = true; status(); throw e; }
-  if (S.offline) { S.offline = false; retryTiles(); }
+  if (S.offline) { S.offline = false; retryTiles(); if (cur() && !playing) refresh(); }
   const failing = S.state.error;
   S.state = st;
   const old = cur(), first = S.at < 0, list = st.snapshots;

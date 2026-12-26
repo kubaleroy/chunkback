@@ -71,6 +71,7 @@ progress { width: 100%; accent-color: var(--amber); }
 .moments { list-style: none; margin: 0; padding: 0; }
 .moments button { width: 100%; display: flex; justify-content: space-between; border-color: transparent; background: none; padding: 6px 8px; }
 .moments button:hover, .moments button.on { background: var(--raise); }
+.moments .num { flex: none; margin-left: 8px; }
 .moments small { display: block; color: var(--dim); }
 .moments button { text-align: left; }
 details summary { padding: 8px 2px; color: var(--dim); cursor: pointer; }
@@ -124,7 +125,7 @@ dialog img { display: block; max-width: 100%; max-height: 60vh; margin: 0 auto 1
   #top { padding: 8px; flex-wrap: wrap; gap: 6px; }
   #panel { top: auto; width: 100%; height: min(48vh, 440px); border-right: 0; border-top: 1px solid var(--line); border-radius: 12px 12px 0 0; transition: transform .2s; }
   #panel.shut { transform: translateY(calc(100% - 70px)); }
-  #grip { display: grid; place-items: center; height: 22px; min-height: 22px; border: 0; background: none; width: 100%; }
+  #grip { display: grid; place-items: center; height: 24px; min-height: 24px; border: 0; background: none; width: 100%; }
   #grip i { width: 40px; height: 4px; border-radius: 2px; background: var(--dim); }
   #tabs button { min-height: 46px; }
   #tools { bottom: auto; top: 8px; right: 8px; }
