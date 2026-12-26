@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -206,12 +207,28 @@ func (e *Engine) RestoreArea(src *Snapshot, a Area) (*Result, error) {
 	return res, nil
 }
 
+// Running reports whether a server has the world open. The lock on the world
+// cannot always be seen (network folders, Docker Desktop, separate machines),
+// so a server that answers on RCON counts as well.
+func (e *Engine) Running(w *world.World) (bool, error) {
+	used, err := w.InUse()
+	if used || err != nil || e.Opt.RCON == "" {
+		return used, err
+	}
+	c, err := e.Server()
+	if err == nil {
+		c.Close()
+	}
+	var ne *net.OpError // anything but a failure to connect means somebody is there
+	return !errors.As(err, &ne) || ne.Op != "dial", nil
+}
+
 func (e *Engine) mustBeClosed() error {
 	w, err := world.Open(e.Opt.World)
 	if err != nil {
 		return err
 	}
-	used, err := w.InUse()
+	used, err := e.Running(w)
 	if err != nil {
 		return err
 	}
@@ -280,31 +297,10 @@ func (e *Engine) rewrite(path string, good *Slots, pick func(i int) (bool, Hash,
 	if f != nil {
 		f.Close() // Windows cannot replace an open file
 	}
-	if err := makeDir(filepath.Dir(path)); err != nil {
+	if err := anvil.MkdirAll(filepath.Dir(path)); err != nil {
 		return n, notes, err
 	}
 	return n, notes, anvil.Write(path, &out)
-}
-
-// makeDir is MkdirAll with new folders owned like the one they are in, so that
-// the server can write to them.
-func makeDir(dir string) error {
-	parent := filepath.Dir(dir)
-	st, err := os.Stat(dir)
-	if err == nil || parent == dir {
-		return err
-	}
-	if err := makeDir(parent); err != nil {
-		return err
-	}
-	if st, err = os.Stat(parent); err != nil {
-		return err
-	}
-	if err := os.Mkdir(dir, 0o755); err != nil && !os.IsExist(err) {
-		return err
-	}
-	matchOwner(dir, st)
-	return nil
 }
 
 // Damaged lists chunks that could not be read at the last snapshot.
@@ -634,7 +630,7 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 	}
 	// offline makes sure that the server will not write the file as well.
 	offline := func() (live bool, err error) {
-		if live, err = w.InUse(); err != nil || !live {
+		if live, err = e.Running(w); err != nil || !live {
 			return live, err
 		}
 		c, err := e.Server()
@@ -720,7 +716,7 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 			res.Notes = append(res.Notes, fmt.Sprintf("%s had left the server riding a %s, which is gone now. Restore everything from snapshot %s to get it back.", label, is.Str("id"), pre.ID))
 		}
 	}
-	if err := makeDir(filepath.Dir(path)); err != nil {
+	if err := anvil.MkdirAll(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	if err := anvil.WriteFileAtomic(path, b, 0o644); err != nil {

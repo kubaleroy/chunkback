@@ -1,0 +1,9 @@
+.git
+.github
+dist
+docs
+data
+backups
+.env
+chunkback.toml
+chunkback-repo

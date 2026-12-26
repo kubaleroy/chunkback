@@ -1,0 +1,21 @@
+# A systemd user unit: copy to ~/.config/systemd/user/chunkback.service
+# as the user that runs the Minecraft server, change the path to chunkback.toml, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now chunkback
+#   loginctl enable-linger    (so that it runs while you are not logged in)
+#   journalctl --user -u chunkback    (its messages)
+[Unit]
+Description=Chunkback, the history of a Minecraft world
+
+[Service]
+ExecStart=%h/.local/bin/chunkback -c %h/minecraft/chunkback.toml run
+Restart=on-failure
+RestartSec=30
+# Leave the processor and the disk to the game.
+Nice=10
+IOSchedulingPriority=7
+# A restore that has started is finished before stopping.
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=default.target
