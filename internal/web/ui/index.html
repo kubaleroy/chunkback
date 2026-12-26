@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-visual">
 <meta name="theme-color" content="#14191b">
 <title>Chunkback</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -10,44 +10,54 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<canvas id="map" tabindex="0" aria-label="Map of the world. Drag to move, scroll to zoom."></canvas>
+<canvas id="map" tabindex="0" role="application" aria-label="Map of the world. Arrow keys move, plus and minus zoom, G goes to coordinates."></canvas>
 
 <header id="top">
-  <div class="brand"><strong id="world">Chunkback</strong><span id="status" role="status"></span></div>
-  <nav id="dims" aria-label="Dimension"></nav>
+  <div class="brand"><strong id="world">Chunkback</strong><span id="status"></span></div>
+  <nav id="dims" aria-label="Dimension" hidden></nav>
 </header>
 
 <div id="tools">
-  <button id="zoom-in" aria-label="Zoom in">+</button>
-  <button id="zoom-out" aria-label="Zoom out">−</button>
-  <button id="fit" aria-label="Show everything"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4"/></svg></button>
+  <button id="zoom-in" aria-label="Zoom in" title="Zoom in">+</button>
+  <button id="zoom-out" aria-label="Zoom out" title="Zoom out">−</button>
+  <button id="fit" aria-label="Show the whole map" title="Show the whole map"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4"/></svg></button>
+  <button id="goto" aria-label="Go to coordinates" title="Go to coordinates (G)"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="5"/><path d="M10 2v5M10 13v5M2 10h5M13 10h5"/></svg></button>
   <button id="select" aria-pressed="false">Select area</button>
 </div>
 <output id="coords"></output>
 
 <aside id="panel">
-  <button id="grip" aria-label="Show or hide the panel"><i></i></button>
+  <button id="grip" aria-label="Panel" aria-expanded="true" aria-controls="panel"><i></i></button>
   <div id="tabs" role="tablist">
     <button role="tab" id="tab-changes" aria-controls="changes" aria-selected="true">Changes</button>
-    <button role="tab" id="tab-area" aria-controls="area" aria-selected="false">Area</button>
-    <button role="tab" id="tab-players" aria-controls="players" aria-selected="false">Players</button>
+    <button role="tab" id="tab-area" aria-controls="area" aria-selected="false" tabindex="-1">Area</button>
+    <button role="tab" id="tab-players" aria-controls="players" aria-selected="false" tabindex="-1">Players</button>
   </div>
   <section id="changes" role="tabpanel" aria-labelledby="tab-changes"></section>
-  <section id="area" role="tabpanel" aria-labelledby="tab-area" hidden></section>
+  <section id="area" role="tabpanel" aria-labelledby="tab-area" hidden>
+    <h2 id="area-title"></h2>
+    <p id="area-hint">Select an area on the map or type its corners to see when it changed, watch it grow, or bring it back.</p>
+    <div class="box" id="box">
+      <span>x</span><input type="number" step="1" id="x1" aria-label="x of one corner"><span>to</span><input type="number" step="1" id="x2" aria-label="x of the opposite corner">
+      <span>z</span><input type="number" step="1" id="z1" aria-label="z of one corner"><span>to</span><input type="number" step="1" id="z2" aria-label="z of the opposite corner">
+    </div>
+    <div id="area-rest"></div>
+  </section>
   <section id="players" role="tabpanel" aria-labelledby="tab-players" hidden></section>
 </aside>
 
 <footer id="time">
   <button id="play" aria-label="Play"><svg viewBox="0 0 20 20" aria-hidden="true"><path class="p" d="M6 4l10 6-10 6z"/><path class="s" d="M6 4h3v12H6zM11 4h3v12h-3z"/></svg></button>
   <button id="prev" aria-label="Previous snapshot">‹</button>
-  <div id="when"><b id="when-date"></b><span id="when-note"></span></div>
+  <button id="when" title="About this snapshot"><b id="when-date"></b><span id="when-note"></span></button>
   <button id="next" aria-label="Next snapshot">›</button>
-  <div id="track" tabindex="0" role="slider" aria-label="Time"><canvas id="bars"></canvas><div id="from"></div><div id="now"></div></div>
+  <div id="track" tabindex="0" role="slider" aria-label="Time"><canvas id="bars"></canvas><div id="from" hidden></div><div id="now" hidden></div></div>
   <button id="latest">Latest</button>
+  <button id="snap" aria-label="Take a snapshot now" title="Take a snapshot now" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 6h3.2l1.3-2h6l1.3 2h3.2v10h-15z"/><circle cx="10" cy="10.8" r="3"/></svg></button>
 </footer>
 
-<dialog id="dialog"></dialog>
-<div id="toast" role="alert" hidden></div>
+<dialog id="dialog" aria-labelledby="dialog-title" tabindex="-1"></dialog>
+<div id="toast" role="alert" popover="manual"></div>
 <script src="app.js" type="module"></script>
 </body>
 </html>
