@@ -58,6 +58,11 @@ type Server struct {
 	listJSON json.RawMessage
 	listTag  string
 
+	runMu   sync.Mutex
+	isUp    bool
+	upAt    time.Time
+	upCheck chan struct{} // closed when the check that is under way is done
+
 	draw, compare chan struct{}
 }
 
@@ -304,6 +309,40 @@ func (s *Server) snapshots() (json.RawMessage, string, error) {
 	return s.listJSON, s.listTag, nil
 }
 
+// serverUp says whether the Minecraft server runs. Finding out can take an RCON
+// connection, so the answer is up to half a minute old and renewed in the
+// background; with fresh it waits for a new one, but not for long.
+func (s *Server) serverUp(fresh bool) bool {
+	s.runMu.Lock()
+	first := s.upAt.IsZero()
+	if s.upCheck == nil && (fresh || time.Since(s.upAt) > 30*time.Second) {
+		c := make(chan struct{})
+		s.upCheck = c
+		go func() {
+			up := false
+			if w, err := world.Open(s.e.Opt.World); err == nil {
+				up, err = s.e.Running(w)
+				up = up || err != nil // as a restore would see it
+			}
+			s.runMu.Lock()
+			s.isUp, s.upAt, s.upCheck = up, time.Now(), nil
+			s.runMu.Unlock()
+			close(c)
+		}()
+	}
+	c := s.upCheck
+	s.runMu.Unlock()
+	if c != nil && (first || fresh) {
+		select {
+		case <-c:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	return s.isUp
+}
+
 // state leaves the snapshots out when the page already has them, as its tag says.
 func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	list, tag, err := s.snapshots()
@@ -311,12 +350,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err)
 		return
 	}
-	running := false
-	if wd, err := world.Open(s.e.Opt.World); err == nil {
-		if u, err := wd.InUse(); err == nil {
-			running = u
-		}
-	}
+	running := s.serverUp(r.FormValue("fresh") != "")
 	s.mu.Lock()
 	m := map[string]any{
 		"tag": tag, "allowRestore": s.o.AllowRestore, "allowSnapshot": s.maySnapshot(), "rcon": s.e.Opt.RCON != "", "running": running,

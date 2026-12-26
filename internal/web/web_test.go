@@ -4,12 +4,14 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -315,5 +317,51 @@ func TestHugeAreaIsCut(t *testing.T) {
 		if err := s.fit(x, &c.in); (err == nil) != c.ok || c.ok && c.in != c.out {
 			t.Errorf("%+v, want %+v (%v)", c.in, c.out, err)
 		}
+	}
+}
+
+// A server whose lock cannot be seen is found through RCON, but the page's
+// poll must neither wait for that nor ask every time.
+func TestServerUpIsRemembered(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var asked atomic.Int32
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			asked.Add(1)
+			c.Close()
+		}
+	}()
+	s := server(t, Options{})
+	if err := os.WriteFile(filepath.Join(s.e.Opt.World, "level.dat"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.e.Opt.RCON = l.Addr().String()
+	up := func(q string) bool {
+		var st struct{ Running bool }
+		json.Unmarshal(do(s, "GET", "/api/state"+q, "").Body.Bytes(), &st)
+		return st.Running
+	}
+	for range 5 {
+		if !up("") {
+			t.Fatal("not running")
+		}
+	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("asked %d times", n)
+	}
+	l.Close()
+	if !up("") {
+		t.Error("the answer was not remembered")
+	}
+	if up("?fresh=1") {
+		t.Error("a fresh answer was not fetched")
 	}
 }

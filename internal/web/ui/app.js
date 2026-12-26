@@ -305,7 +305,7 @@ map.addEventListener("pointerup", e => {
   const t = tap; tap = null;
   if (gesture) {
     if (t) { gesture = null; pick(true); return toast("Drag across the map to select an area", true); }
-    gesture = null; pick(false); fillBox(); tab("area");
+    gesture = null; pick(false); fillBox(); if ($("toast").matches(":popover-open")) $("toast").hidePopover(); tab("area");
     if (narrow.matches) { const a = S.area; look(a.x1, a.z1, a.x2, a.z2, view.s); }
   } else if (t && S.tab === "changes") openSite(t.x, t.y);
 });
@@ -413,6 +413,7 @@ function marks() {
   const when = day.format(new Date(s.time));
   t.setAttribute("aria-valuetext", when);
   $("when-date").textContent = day.format(new Date(s.time), narrow.matches);
+  $("when").classList.toggle("bad", !!s.problems);
   $("when-note").textContent = s.problems ? many(s.problems.length, "problem") : s.label || (s.pinned ? "Kept for good" : ago(time(s)));
 }
 const nearest = px => xs.reduce((b, x, i) => Math.abs(x - px) < Math.abs(xs[b] - px) ? i : b, 0);
@@ -525,6 +526,12 @@ function askSnapshot() {
     el("h2", {}, "Take a snapshot now"), el("label", {}, "Name (optional)", name),
     row(closer("Cancel", { type: "button" }), el("button", { class: "go" }, "Take snapshot"))));
 }
+$("alert").onclick = () => {
+  const st = S.state, last = S.snaps.at(-1), m = Math.round(st.every / 60);
+  dialog(el("h2", {}, "The last snapshot failed"), el("p", {}, sentence(st.error)),
+    el("p", {}, `${last ? `Changes since ${day.format(new Date(time(last) * 1000))} are not saved.` : "Nothing is saved yet."} ${st.every ? `Chunkback tries again every ${m % 60 ? many(m, "minute") : many(m / 60, "hour")}.` : ""}`),
+    row(st.allowSnapshot && el("button", { onclick: askSnapshot }, "Try now…"), closer("Close", { class: "go", "data-focus": "" })));
+};
 $("snap").onclick = () => { stop(); askSnapshot(); };
 
 // ---- panel ----
@@ -615,9 +622,8 @@ let compared = "";
 async function showChanges(fresh, signal) {
   const s = cur(), from = S.snaps[S.from], box = $("changes");
   const ranges = [["last", "Last snapshot"], ["hour", "1 hour"], ["day", "24 hours"], ["week", "7 days"], ["month", "30 days"], ["all", "Everything"]];
-  const failed = S.follow && S.state.error, topic = `${from?.id} ${s.id}`;
+  const topic = `${from?.id} ${s.id}`;
   const head = [
-    failed && el("div", { class: "warn" }, el("p", {}, el("b", {}, "The last snapshot failed")), el("p", {}, sentence(failed))),
     el("div", { class: "ranges", role: "group", "aria-label": "Period" }, ranges.map(([k, t]) =>
       el("button", { "data-f": `range ${k}`, "aria-pressed": String(S.range === k), onclick: () => { S.range = k; setFrom(); marks(); refresh(); } }, t))),
     s.problems && problems(s, 3),
@@ -749,7 +755,7 @@ async function askRestore(a, s) {
       row(closer("OK", { class: "go" })));
     return;
   }
-  await load(); // whether the server runs may have changed
+  await loadFresh();
   const st = S.state, live = st.running, c = inChunks(a), chunks = (c.x2 - c.x1 + 1) / 16 * ((c.z2 - c.z1 + 1) / 16);
   const no = live && !st.rcon ? "The server is running and Chunkback cannot talk to it, because RCON is not set up. Stop the server, or enable RCON in server.properties and restart both."
     : live && chunks > st.maxLiveChunks ? `The area touches ${many(chunks, "chunk")}. While the server runs, at most ${fmt(st.maxLiveChunks)} can be restored at once. Pick a smaller area or stop the server.` : "";
@@ -835,7 +841,7 @@ async function showPlayer(s, p, fresh, signal) {
     el("h2", { class: "apart" }, "Inventory"), items(v.items), el("h2", {}, "Ender chest"), items(v.ender));
 }
 async function askPlayer(s, p, name) {
-  await load();
+  await loadFresh();
   if (S.state.running && !S.state.rcon) {
     dialog(el("h2", {}, "This cannot be done now"), el("p", {}, "The server is running, and without RCON Chunkback cannot tell whether the player is online. Stop the server, or enable RCON in server.properties and restart both."), row(closer("OK")));
     return;
@@ -896,11 +902,13 @@ addEventListener("hashchange", guard(async () => { // typed or pasted; our own c
 // ---- start ----
 function status() {
   const st = S.state, last = S.snaps.at(-1), n = $("status"), j = st.job, p = j ? j.progress : st.progress;
-  const bad = S.offline ? "No connection to Chunkback. Trying again…" : st.error ? `Last snapshot failed: ${st.error}` : "";
-  const text = bad || (j ? `${j.title}…` : p && last ? "Taking a snapshot…" : last ? `${many(S.snaps.length, "snapshot")}, last check ${ago(Math.max(st.checked, time(last)))}` : "Taking the first snapshot…");
+  const bad = S.offline ? "No connection to Chunkback. Trying again…" : "";
+  const text = bad || (j ? `${j.title}…` : p && last ? "Taking a snapshot…" : last && st.error ? `${many(S.snaps.length, "snapshot")}, the newest ${ago(time(last))}` : last ? `${many(S.snaps.length, "snapshot")}, last check ${ago(Math.max(st.checked, time(last)))}` : st.error ? "No snapshot yet" : "Taking the first snapshot…");
   n.classList.toggle("bad", !!bad);
   bad ? n.setAttribute("role", "status") : n.removeAttribute("role");
   if (n.textContent !== text) n.textContent = n.title = text;
+  if ($("alert").hidden !== !st.error) { $("alert").hidden = !st.error; head = $("top").offsetHeight; redraw(); }
+  if (st.error && $("alert-text").textContent !== st.error) $("alert-text").textContent = st.error;
   $("snap").hidden = !st.allowSnapshot;
   $("snap").disabled = !!j;
   const name = last?.world.name || "Chunkback";
@@ -909,18 +917,18 @@ function status() {
 }
 let loadingState;
 const load = () => loadingState ??= loadState().finally(() => loadingState = null);
-async function loadState() {
+const loadFresh = async () => { await loadingState?.catch(() => {}); return loadState("&fresh=1"); }; // asks whether the server runs right now
+async function loadState(more = "") {
   let st;
-  try { st = await api(`api/state?tag=${S.tag}`); }
+  try { st = await api(`api/state?tag=${S.tag}${more}`); }
   catch (e) { S.offline = true; status(); throw e; }
   if (S.offline) { S.offline = false; retryTiles(); if (cur() && !playing) refresh(); }
-  const failing = S.state.error;
   S.state = st;
   const old = cur(), first = S.at < 0, list = st.snapshots;
   if (list) { S.snaps = list; S.tag = st.tag; }
   status();
   if (!S.snaps.length) { S.at = -1; marks(); return empty(); }
-  if (!list) { if (failing !== st.error && S.tab === "changes" && !playing) refresh(); return; }
+  if (!list) return;
   if (first) {
     S.at = S.snaps.length - 1;
     const placed = readHash();
