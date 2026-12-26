@@ -282,7 +282,7 @@ func (e *Engine) rewrite(path string, good *Slots, pick func(i int) (bool, Hash,
 	if f != nil {
 		f.Close() // Windows cannot replace an open file
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := anvil.MkdirAll(filepath.Dir(path)); err != nil {
 		return n, notes, err
 	}
 	return n, notes, anvil.Write(path, &out)

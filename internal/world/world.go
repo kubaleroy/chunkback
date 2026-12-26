@@ -305,6 +305,8 @@ func (w *World) Hold() (release func(), err error) {
 	if held[p] {
 		return nil, ErrInUse
 	}
+	_, err = os.Stat(p)
+	fresh := os.IsNotExist(err)
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
@@ -312,6 +314,9 @@ func (w *World) Hold() (release func(), err error) {
 	if err := lockFile(f); err != nil {
 		f.Close()
 		return nil, ErrInUse
+	}
+	if fresh {
+		anvil.OwnLikeParent(p)
 	}
 	held[p] = true
 	return func() {
