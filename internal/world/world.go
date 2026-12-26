@@ -52,6 +52,10 @@ func Open(dir string) (*World, error) {
 	}
 	w := &World{Dir: dir, Roots: []Root{{"", dir}}}
 	for key, dim := range map[string]string{"_nether": "DIM-1", "_the_end": "DIM1"} {
+		// Left over from before an update moved the dimension into the world.
+		if _, err := os.Stat(filepath.Join(dir, "dimensions", "minecraft", "the"+strings.TrimPrefix(key, "_the"), "region")); err == nil {
+			continue
+		}
 		if st, err := os.Stat(filepath.Join(dir+key, dim)); err == nil && st.IsDir() {
 			w.Roots = append(w.Roots, Root{key, dir + key})
 		}

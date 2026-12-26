@@ -280,10 +280,31 @@ func (e *Engine) rewrite(path string, good *Slots, pick func(i int) (bool, Hash,
 	if f != nil {
 		f.Close() // Windows cannot replace an open file
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := makeDir(filepath.Dir(path)); err != nil {
 		return n, notes, err
 	}
 	return n, notes, anvil.Write(path, &out)
+}
+
+// makeDir is MkdirAll with new folders owned like the one they are in, so that
+// the server can write to them.
+func makeDir(dir string) error {
+	parent := filepath.Dir(dir)
+	st, err := os.Stat(dir)
+	if err == nil || parent == dir {
+		return err
+	}
+	if err := makeDir(parent); err != nil {
+		return err
+	}
+	if st, err = os.Stat(parent); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil && !os.IsExist(err) {
+		return err
+	}
+	matchOwner(dir, st)
+	return nil
 }
 
 // Damaged lists chunks that could not be read at the last snapshot.
@@ -699,7 +720,7 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 			res.Notes = append(res.Notes, fmt.Sprintf("%s had left the server riding a %s, which is gone now. Restore everything from snapshot %s to get it back.", label, is.Str("id"), pre.ID))
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := makeDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	if err := anvil.WriteFileAtomic(path, b, 0o644); err != nil {
