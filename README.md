@@ -74,9 +74,20 @@ chunkback run
 
 To start it with the machine, see [contrib/chunkback.service](contrib/chunkback.service) (systemd) or [docs/windows.md](docs/windows.md).
 
+## The map
+
+- **Time.** Move the bar, step with the arrows or press play. A click on the date tells more about that snapshot and lets you name it or keep it for good. The camera button takes one now.
+- **Changes** lists the places where something was built or removed in the last hour, day, week or longer.
+- **Area.** Drag over the map after *Select area*, or type two corners. You see when that place changed, can watch a timelapse of it and put it back.
+- **Players** shows what each player carried at that moment, and can give it back.
+- **Go to coordinates** (or <kbd>G</kbd> while the map has the focus) takes `120 -340`, `120 64 -340` or what <kbd>F3</kbd>+<kbd>C</kbd> copies in the game.
+- The address of the page holds the place, dimension, moment and selected area, so you can bookmark it or send it to somebody who can open your map.
+
+If a scheduled snapshot fails, a red box on the map says why until one works again.
+
 ## Restoring
 
-Every restore takes a snapshot first and prints its id, so you can undo it by restoring that one.
+Every restore takes a snapshot first and prints its id, so you can undo it by restoring that one. The map has an Undo button after a restore.
 
 ```sh
 chunkback restore area 3h overworld 100 -40 160 20
@@ -151,7 +162,7 @@ Each setting can be in `chunkback.toml`, in an environment variable, or both; th
 | `every` | `CHUNKBACK_EVERY` | `"10m"` | time between snapshots, at least `1m`. `run` skips a snapshot if nothing changed |
 | `listen` | `CHUNKBACK_LISTEN` | `"127.0.0.1:8427"` | address of the map |
 | `password` | `CHUNKBACK_PASSWORD` | none | password for the map |
-| `allow_restore` | `CHUNKBACK_ALLOW_RESTORE` | `false` | let the map restore areas and players and pin snapshots |
+| `allow_restore` | `CHUNKBACK_ALLOW_RESTORE` | `false` | let the map restore areas and players, and name and pin snapshots |
 | `hosts` | `CHUNKBACK_HOSTS` | `[]` | names under which the map may be opened, see below |
 | `exclude` | `CHUNKBACK_EXCLUDE` | `[]` | files and folders in the world to leave out, such as `["*.bak", "some-mod/cache"]`. A pattern without `/` matches the name in any folder |
 | `workers` | | half of the processor cores | how many region files to read at once |
@@ -178,7 +189,7 @@ The map shows bases, player positions and what was built, so treat it as private
 
 - It listens on `127.0.0.1` only, unless you change `listen`. It has no HTTPS of its own.
 - `password` protects it. After 10 wrong passwords in a minute, nobody can log in until the minute is over. A login lasts 30 days or until Chunkback restarts.
-- Everybody who can open the map can also take a snapshot. Restoring and pinning are off until you set `allow_restore = true`. With that, and `listen` open to other machines, Chunkback refuses to start without a password. Restoring the whole world is only possible on the command line.
+- Everybody who can open the map can also take a snapshot, unless `listen` is open to other machines without a password. Restoring, naming and pinning are off until you set `allow_restore = true`. With that, and `listen` open to other machines, Chunkback refuses to start without a password. Restoring the whole world is only possible on the command line.
 - It answers only to `localhost`, IP addresses, names ending in `.ts.net` and the names in `hosts`. That keeps other web sites from reaching it through your browser. Behind a reverse proxy, add the proxy's name to `hosts`.
 
 To reach it from other devices, leave `listen` as it is and put something with HTTPS in front of it. With [Tailscale](https://tailscale.com/kb/1312/serve) that is `tailscale serve --bg 8427`. Everyone in your tailnet that may reach the machine can then open the map, so set a password first, above all if `allow_restore` is on.

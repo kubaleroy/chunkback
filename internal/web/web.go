@@ -2,6 +2,7 @@
 package web
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -45,34 +46,43 @@ type Server struct {
 	secret [32]byte
 	mux    http.Handler
 
-	mu      sync.Mutex
-	lastErr string
-	lastTry time.Time
-	job     *job
-	jobs    int
-	fails   []time.Time
+	mu       sync.Mutex
+	lastErr  string
+	lastTry  time.Time
+	progress []int // done and total of the scheduled snapshot being taken
+	jobs     []*job
+	fails    []time.Time
 
-	draw chan struct{}
+	listMu   sync.Mutex
+	list     []*engine.Snapshot
+	listJSON json.RawMessage
+	listTag  string
+
+	runMu   sync.Mutex
+	isUp    bool
+	upAt    time.Time
+	upCheck chan struct{} // closed when the check that is under way is done
+
+	draw, compare chan struct{}
 }
 
 type job struct {
-	ID     int            `json:"id"`
-	Title  string         `json:"title"`
-	Done   bool           `json:"done"`
-	Error  string         `json:"error,omitempty"`
-	Result *engine.Result `json:"result,omitempty"`
+	ID       int64          `json:"id"`
+	Title    string         `json:"title"`
+	Done     bool           `json:"done"`
+	Progress []int          `json:"progress,omitempty"`
+	Error    string         `json:"error,omitempty"`
+	Result   *engine.Result `json:"result,omitempty"`
 }
 
 func New(e *engine.Engine, o Options) (*Server, error) {
-	host, _, err := net.SplitHostPort(o.Listen)
-	if err != nil {
+	if _, _, err := net.SplitHostPort(o.Listen); err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
-	ip := net.ParseIP(host)
-	if local := host == "localhost" || ip != nil && ip.IsLoopback(); !local && o.AllowRestore && o.Password == "" {
+	if !o.local() && o.AllowRestore && o.Password == "" {
 		return nil, errors.New("allow_restore needs a password when the map is reachable from other machines (listen is " + o.Listen + ")")
 	}
-	s := &Server{e: e, o: o, draw: make(chan struct{}, 3)}
+	s := &Server{e: e, o: o, draw: make(chan struct{}, 3), compare: make(chan struct{}, 1)}
 	if _, err := rand.Read(s.secret[:]); err != nil {
 		return nil, err
 	}
@@ -95,12 +105,26 @@ func New(e *engine.Engine, o Options) (*Server, error) {
 	return s, nil
 }
 
+func (o Options) local() bool {
+	host, _, _ := net.SplitHostPort(o.Listen)
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
+// Progress records how far the scheduled snapshot is.
+func (s *Server) Progress(done, total int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.progress = []int{done, total}
+}
+
 // SetError records the outcome of the last scheduled snapshot.
 func (s *Server) SetError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastTry = time.Now()
 	s.lastErr = ""
+	s.progress = nil
 	if err != nil {
 		s.lastErr = err.Error()
 	}
@@ -121,7 +145,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// A restore must not be cut off half way.
 	for {
 		s.mu.Lock()
-		busy := s.job != nil && !s.job.Done
+		busy := s.running() != nil
 		s.mu.Unlock()
 		if !busy {
 			return nil
@@ -208,9 +232,22 @@ func fail(w http.ResponseWriter, code int, err error) {
 	json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 }
 
-func reply(w http.ResponseWriter, v any) {
+func reply(w http.ResponseWriter, r *http.Request, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	w.Header().Set("Vary", "Accept-Encoding")
+	if len(b) < 2048 || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Write(b)
+		return
+	}
+	w.Header().Set("Content-Encoding", "gzip")
+	z, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	z.Write(b)
+	z.Close()
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
@@ -239,14 +276,20 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	day := time.Now().Unix() / 86400
 	http.SetCookie(w, &http.Cookie{Name: session, Value: fmt.Sprintf("%d.%s", day, s.token(day)), Path: "/", MaxAge: sessionDays * 86400,
 		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"})
-	reply(w, map[string]bool{"ok": true})
+	reply(w, r, map[string]bool{"ok": true})
 }
 
-func (s *Server) state(w http.ResponseWriter, r *http.Request) {
+// snapshots returns the list as JSON and a tag that changes when it does. The
+// list can be megabytes long, so it is built once and sent once to each page.
+func (s *Server) snapshots() (json.RawMessage, string, error) {
+	s.listMu.Lock()
+	defer s.listMu.Unlock()
 	all, err := s.e.List()
 	if err != nil {
-		fail(w, 500, err)
-		return
+		return nil, "", err
+	}
+	if s.listTag != "" && slices.Equal(all, s.list) { // the engine keeps the same pointer until a file changes
+		return s.listJSON, s.listTag, nil
 	}
 	type snap struct {
 		*engine.Snapshot
@@ -257,19 +300,68 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	for i, x := range all {
 		list[i] = snap{Snapshot: x}
 	}
-	running := false
-	if wd, err := world.Open(s.e.Opt.World); err == nil {
-		if u, err := wd.InUse(); err == nil {
-			running = u
+	b, err := json.Marshal(list)
+	if err != nil {
+		return nil, "", err
+	}
+	h := sha256.Sum256(b)
+	s.list, s.listJSON, s.listTag = all, b, hex.EncodeToString(h[:8])
+	return s.listJSON, s.listTag, nil
+}
+
+// serverUp says whether the Minecraft server runs. Finding out can take an RCON
+// connection, so the answer is up to half a minute old and renewed in the
+// background; with fresh it waits for a new one, but not for long.
+func (s *Server) serverUp(fresh bool) bool {
+	s.runMu.Lock()
+	first := s.upAt.IsZero()
+	if s.upCheck == nil && (fresh || time.Since(s.upAt) > 30*time.Second) {
+		c := make(chan struct{})
+		s.upCheck = c
+		go func() {
+			up := false
+			if w, err := world.Open(s.e.Opt.World); err == nil {
+				up, err = s.e.Running(w)
+				up = up || err != nil // as a restore would see it
+			}
+			s.runMu.Lock()
+			s.isUp, s.upAt, s.upCheck = up, time.Now(), nil
+			s.runMu.Unlock()
+			close(c)
+		}()
+	}
+	c := s.upCheck
+	s.runMu.Unlock()
+	if c != nil && (first || fresh) {
+		select {
+		case <-c:
+		case <-time.After(5 * time.Second):
 		}
 	}
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	return s.isUp
+}
+
+// state leaves the snapshots out when the page already has them, as its tag says.
+func (s *Server) state(w http.ResponseWriter, r *http.Request) {
+	list, tag, err := s.snapshots()
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	running := s.serverUp(r.FormValue("fresh") != "")
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	reply(w, map[string]any{
-		"snapshots": list, "allowRestore": s.o.AllowRestore, "rcon": s.e.Opt.RCON != "", "running": running,
-		"every": int(s.o.Every.Seconds()), "error": s.lastErr, "checked": s.lastTry.Unix(), "bytes": s.e.Store.Stats().Bytes,
-		"version": s.o.Version, "job": s.job, "maxLiveChunks": engine.MaxLiveChunks,
-	})
+	m := map[string]any{
+		"tag": tag, "allowRestore": s.o.AllowRestore, "allowSnapshot": s.maySnapshot(), "rcon": s.e.Opt.RCON != "", "running": running,
+		"every": int(s.o.Every.Seconds()), "error": s.lastErr, "checked": s.lastTry.Unix(), "progress": s.progress, "bytes": s.e.Store.Stats().Bytes,
+		"version": s.o.Version, "job": s.running(), "maxLiveChunks": engine.MaxLiveChunks,
+	}
+	s.mu.Unlock()
+	if r.FormValue("tag") != tag {
+		m["snapshots"] = list
+	}
+	reply(w, r, m)
 }
 
 func (s *Server) find(w http.ResponseWriter, id string) *engine.Snapshot {
@@ -291,7 +383,9 @@ func (s *Server) dims(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err)
 		return
 	}
-	reply(w, d)
+	// Another day the snapshot may be gone, but it never changes.
+	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+	reply(w, r, d)
 }
 
 func (s *Server) tile(w http.ResponseWriter, r *http.Request) {
@@ -331,6 +425,14 @@ func (s *Server) changes(w http.ResponseWriter, r *http.Request) {
 	if b == nil {
 		return
 	}
+	// Comparing far apart moments of a big world takes all processors for a
+	// while. One at a time, and not for a page that has moved on.
+	select {
+	case s.compare <- struct{}{}:
+		defer func() { <-s.compare }()
+	case <-r.Context().Done():
+		return
+	}
 	sites, err := s.e.Compare(a, b)
 	if err != nil {
 		fail(w, 500, err)
@@ -339,7 +441,7 @@ func (s *Server) changes(w http.ResponseWriter, r *http.Request) {
 	if sites == nil {
 		sites = []engine.Site{}
 	}
-	reply(w, sites)
+	reply(w, r, sites)
 }
 
 func area(r *http.Request) (a engine.Area, err error) {
@@ -363,7 +465,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err)
 		return
 	}
-	reply(w, h)
+	reply(w, r, h)
 }
 
 func (s *Server) player(w http.ResponseWriter, r *http.Request) {
@@ -376,7 +478,7 @@ func (s *Server) player(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, err)
 		return
 	}
-	reply(w, p)
+	reply(w, r, p)
 }
 
 func (s *Server) timelapse(w http.ResponseWriter, r *http.Request) {
@@ -396,47 +498,76 @@ func (s *Server) timelapse(w http.ResponseWriter, r *http.Request) {
 	w.Write(b)
 }
 
+// running returns the job that is not finished, if any. s.mu must be held.
+func (s *Server) running() *job {
+	if n := len(s.jobs); n > 0 && !s.jobs[n-1].Done {
+		return s.jobs[n-1]
+	}
+	return nil
+}
+
+// getJob returns the job with the given id, or else the last one.
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	reply(w, s.job)
+	id := r.FormValue("id")
+	for _, j := range slices.Backward(s.jobs) {
+		if id == "" || id == strconv.FormatInt(j.ID, 10) {
+			reply(w, r, j)
+			return
+		}
+	}
+	reply(w, r, nil)
 }
 
 // start runs f in the background; the page polls for the outcome.
-func (s *Server) start(w http.ResponseWriter, title string, f func() (*engine.Result, error)) {
+func (s *Server) start(w http.ResponseWriter, r *http.Request, title string, f func(progress func(done, total int)) (*engine.Result, error)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.job != nil && !s.job.Done {
-		fail(w, http.StatusConflict, errors.New("still busy: "+s.job.Title))
+	if j := s.running(); j != nil {
+		fail(w, http.StatusConflict, errors.New("still busy: "+j.Title))
 		return
 	}
-	s.jobs++
-	j := &job{ID: s.jobs, Title: title}
-	s.job = j
+	// Ids must not repeat after a restart, or a page would take another job for its own.
+	j := &job{ID: time.Now().UnixMilli(), Title: title}
+	if n := len(s.jobs); n > 0 {
+		j.ID = max(j.ID, s.jobs[n-1].ID+1)
+	}
+	s.jobs = append(s.jobs[max(0, len(s.jobs)-20):], j)
 	s.o.Logf("from the map: %s", title)
 	go func() {
-		res, err := f()
+		res, err := f(func(done, total int) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			j.Progress = []int{done, total}
+		})
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		d := *j
-		d.Done, d.Result = true, res
+		j.Done, j.Progress, j.Result = true, nil, res
 		if err != nil {
-			d.Error = err.Error()
+			j.Error = err.Error()
 			s.o.Logf("%s failed: %v", title, err)
 		}
-		s.job = &d
 	}()
-	reply(w, j)
+	reply(w, r, j)
+}
+
+func (s *Server) maySnapshot() bool {
+	return s.o.AllowRestore || s.o.Password != "" || s.o.local()
 }
 
 func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
+	if !s.maySnapshot() { // a public map that is only for looking
+		fail(w, http.StatusForbidden, errors.New("taking snapshots from this map needs a password or allow_restore = true in chunkback.toml"))
+		return
+	}
 	var in struct{ Label string }
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		fail(w, 400, err)
 		return
 	}
-	s.start(w, "Taking a snapshot", func() (*engine.Result, error) {
-		_, err := s.e.Snapshot(engine.SnapshotOptions{Reason: "manual", Label: clip(in.Label)})
+	s.start(w, r, "Taking a snapshot", func(progress func(done, total int)) (*engine.Result, error) {
+		_, err := s.e.Snapshot(engine.SnapshotOptions{Reason: "manual", Label: clip(in.Label), Progress: progress})
 		s.SetError(err)
 		return nil, err
 	})
@@ -474,7 +605,7 @@ func (s *Server) pin(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err)
 		return
 	}
-	reply(w, map[string]bool{"ok": true})
+	reply(w, r, map[string]bool{"ok": true})
 }
 
 func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
@@ -497,10 +628,62 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case in.Area != nil:
-		s.start(w, "Restoring the area", func() (*engine.Result, error) { return s.e.Restore(x, *in.Area) })
+		if err := s.fit(x, in.Area); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		s.start(w, r, "Restoring the area", func(func(done, total int)) (*engine.Result, error) {
+			res, err := s.e.Restore(x, *in.Area)
+			if err != nil || res.Live { // RestoreLive takes one itself
+				return res, err
+			}
+			return s.after(x, res), nil
+		})
 	case in.Player != "":
-		s.start(w, "Restoring the player", func() (*engine.Result, error) { return s.e.RestorePlayer(x, in.Player, in.Everything) })
+		s.start(w, r, "Restoring the player", func(func(done, total int)) (*engine.Result, error) {
+			res, err := s.e.RestorePlayer(x, in.Player, in.Everything)
+			if err != nil {
+				return res, err
+			}
+			return s.after(x, res), nil
+		})
 	default:
 		fail(w, 400, errors.New("nothing to restore"))
 	}
+}
+
+// fit cuts an area down to the regions a snapshot has, so that a typing error
+// of a few zeros does not walk through millions of empty ones.
+func (s *Server) fit(x *engine.Snapshot, a *engine.Area) error {
+	t, err := s.e.TreeOf(x)
+	if err != nil {
+		return err
+	}
+	a.X1, a.X2 = min(a.X1, a.X2), max(a.X1, a.X2)
+	a.Z1, a.Z2 = min(a.Z1, a.Z2), max(a.Z1, a.Z2)
+	found := false
+	var x1, z1, x2, z2 int
+	for _, r := range t.Regions {
+		rx, rz := r.X*512, r.Z*512
+		if r.Kind != "region" || r.Dim() != a.Dim || rx > a.X2 || rx+511 < a.X1 || rz > a.Z2 || rz+511 < a.Z1 {
+			continue
+		}
+		if !found {
+			x1, z1, x2, z2, found = rx, rz, rx+511, rz+511, true
+		}
+		x1, z1, x2, z2 = min(x1, rx), min(z1, rz), max(x2, rx+511), max(z2, rz+511)
+	}
+	if !found {
+		return errors.New("that snapshot has nothing in this area")
+	}
+	a.X1, a.Z1, a.X2, a.Z2 = max(a.X1, x1), max(a.Z1, z1), min(a.X2, x2), min(a.Z2, z2)
+	return nil
+}
+
+// after takes a snapshot of the restored world, so that the map shows it.
+func (s *Server) after(x *engine.Snapshot, res *engine.Result) *engine.Result {
+	if _, err := s.e.Snapshot(engine.SnapshotOptions{Reason: "after-restore", SkipUnchanged: true, Label: "After restoring from " + x.Time.Local().Format("2 Jan 2006 15:04")}); err != nil {
+		res.Notes = append(res.Notes, "it worked, but no snapshot could be taken afterwards: "+err.Error())
+	}
+	return res
 }
