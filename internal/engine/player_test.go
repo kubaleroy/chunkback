@@ -168,6 +168,33 @@ func TestRestorePlayerFiles(t *testing.T) {
 	}
 }
 
+func TestRestorePlayerMount(t *testing.T) {
+	e := testWorld(t, 5141)
+	file := filepath.Join(e.Opt.World, "playerdata", annID+".dat")
+	on := func(id int32) nbt.Compound {
+		c := playerNBT(5141, 20)
+		if id != 0 {
+			c["RootVehicle"] = nbt.Compound{"Entity": nbt.Compound{"id": "minecraft:donkey", "UUID": []int32{0, 0, 0, id}}}
+		}
+		return c
+	}
+	for _, x := range []struct {
+		was, is int32
+		notes   string
+	}{{0, 0, ""}, {1, 1, ""}, {1, 0, "two of them"}, {0, 1, "gone now"}, {1, 2, "gone now"}} {
+		writeDat(t, file, on(x.was))
+		s := shot(t, e)
+		writeDat(t, file, on(x.is))
+		r, err := e.RestorePlayer(s, annID, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Join(r.Notes, " "); !strings.Contains(n, x.notes) || x.notes == "" && len(r.Notes) != 1 {
+			t.Errorf("%+v: %s", x, n)
+		}
+	}
+}
+
 func TestOldItems(t *testing.T) {
 	ench := func(id string, l int) nbt.Compound { return nbt.Compound{"id": id, "lvl": int16(l)} }
 	i, ok := item(nbt.Compound{"Slot": int8(3), "id": "minecraft:diamond_sword", "Count": int8(1), "tag": nbt.Compound{

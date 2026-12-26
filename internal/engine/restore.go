@@ -674,8 +674,15 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 	if isDead(old) {
 		res.Notes = append(res.Notes, label+" was dead at that moment, so what they carried had already been dropped. An earlier snapshot may have it.")
 	}
-	if everything && old["RootVehicle"] == nil && cur["RootVehicle"] != nil {
-		res.Notes = append(res.Notes, label+" left the server while riding, and what they rode is gone now, because it is saved with the player. Restore snapshot "+pre.ID+" to get it back.")
+	// A mount or boat is saved with the player who left on it, and nowhere else.
+	was, is := old.Sub("RootVehicle").Sub("Entity"), cur.Sub("RootVehicle").Sub("Entity")
+	if same := fmt.Sprint(was["UUID"]) == fmt.Sprint(is["UUID"]); everything && !same {
+		if was != nil {
+			res.Notes = append(res.Notes, fmt.Sprintf("%s was riding a %s, which comes back too. If it is still somewhere in the world, there may be two of them.", label, was.Str("id")))
+		}
+		if is != nil {
+			res.Notes = append(res.Notes, fmt.Sprintf("%s had left the server riding a %s, which is gone now. Restore everything from snapshot %s to get it back.", label, is.Str("id"), pre.ID))
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
