@@ -564,7 +564,14 @@ $("grip").onclick = () => shut(!$("panel").classList.contains("shut"));
 // fill replaces what a box shows without moving the focus or, unless the
 // content is about something else now, the scroll position.
 const about = new Map();
+// Redrawing a button between press and release would swallow the click.
+let held = null;
+$("panel").addEventListener("pointerdown", () => held ??= new Promise(done => {
+  const up = () => { removeEventListener("pointerup", up, true); removeEventListener("pointercancel", up, true); setTimeout(() => { held = null; done(); }); };
+  addEventListener("pointerup", up, true); addEventListener("pointercancel", up, true);
+}), true);
 function fill(box, topic, ...kids) {
+  if (held) { const n = run; held.then(() => n === run && fill(box, topic, ...kids)); return; }
   const pane = box.closest("section"), a = document.activeElement, f = box.contains(a) && a.dataset.f;
   const top = about.get(box) === topic ? pane.scrollTop : 0;
   about.set(box, topic);
@@ -594,6 +601,7 @@ function setDim(d, move = true) { if (d === S.dim) return; S.dim = d; dimButtons
 let run = 0, asking;
 const refresh = guard(async () => {
   const n = ++run;
+  if (held) { await held; if (n !== run) return; }
   asking?.abort(); asking = new AbortController();
   S.before = false;
   redraw();
@@ -660,7 +668,7 @@ async function showChanges(fresh, signal) {
       bar(p, r),
       p ? el("span", { class: "what" }, "Placed ", list(t.placed, 3)) : null,
       r ? el("span", { class: "what" }, "Removed ", list(t.removed, 3)) : null,
-      near.length ? el("span", { class: "what" }, `Seen nearby: ${near.slice(0, 5).join(", ")}${near.length > 5 ? ` and ${near.length - 5} more` : ""}`) : null);
+      near.length ? el("span", { class: "what" }, `Seen nearby: ${near.slice(0, 5).map(n => /^[0-9a-f-]{36}$/.test(n) ? n.slice(0, 8) : n).join(", ")}${near.length > 5 ? ` and ${near.length - 5} more` : ""}`) : null);
     return card;
   }), l.length > 200 && el("p", {}, `and ${fmt(l.length - 200)} more. Pick a shorter period to see them all.`)];
   const more = rest.length ? el("details", { open: !!S.small, ontoggle: e => { S.small = e.target.open; redraw(); } },
@@ -707,13 +715,16 @@ for (const k of corners) {
 }
 const showOnMap = a => { setDim(a.dim, false); look(a.x1, a.z1, a.x2, a.z2, 8); };
 
+const asQuery = a => `dim=${encodeURIComponent(a.dim)}&x1=${a.x1}&z1=${a.z1}&x2=${a.x2}&z2=${a.z2}`;
+// whole takes over what is typed, so that a button never acts on older numbers.
+const whole = () => readBox() || toast("Fill in both corners first");
 let past = {}; // the last history asked for
 async function showArea(fresh, signal) {
   const a = S.area, rest = $("area-rest"), s = cur();
   $("area-hint").hidden = !!a;
   $("area-title").textContent = a ? `${dimName(a.dim)}, ${fmt(a.x2 - a.x1 + 1)} × ${fmt(a.z2 - a.z1 + 1)} blocks` : `Look at one place ${inDim(S.dim)}`;
   if (!a) return fill(rest, "none", el("button", { class: "go", "data-f": "select", onclick: () => choose(true) }, "Select on the map"));
-  const q = `dim=${encodeURIComponent(a.dim)}&x1=${a.x1}&z1=${a.z1}&x2=${a.x2}&z2=${a.z2}`, key = q + S.tag;
+  const q = asQuery(a), key = q + S.tag;
   if (past.key !== key) {
     const list = await api(`api/history?${q}`, undefined, signal);
     if (!fresh()) return;
@@ -723,11 +734,11 @@ async function showArea(fresh, signal) {
   const byId = new Map(S.snaps.map((s, i) => [s.id, i]));
   fill(rest, q,
     S.state.allowRestore
-      ? el("button", { class: "go", "data-f": "restore", onclick: guard(() => askRestore(a, s)) }, S.follow ? "Restore…" : "Restore this version…")
+      ? el("button", { class: "go", "data-f": "restore", onclick: guard(() => whole() && askRestore(S.area, s)) }, S.follow ? "Restore…" : "Restore this version…")
       : el("p", {}, "Restoring from the map is switched off. Set allow_restore = true in chunkback.toml to use it."),
     row(
-      el("button", { "data-f": "lapse", onclick: () => timelapse(q), disabled: wide || S.snaps.length < 2 }, "Timelapse"),
-      el("button", { "data-f": "show", onclick: () => showOnMap(a) }, "Show on map"),
+      el("button", { "data-f": "lapse", onclick: () => whole() && timelapse(asQuery(S.area)), disabled: wide || S.snaps.length < 2 }, "Timelapse"),
+      el("button", { "data-f": "show", onclick: () => whole() && showOnMap(S.area) }, "Show on map"),
       el("button", { "data-f": "clear", onclick: () => { S.area = null; fillBox(); refresh(); } }, "Clear")),
     wide && el("p", {}, "A timelapse can cover at most 1024 × 1024 blocks."),
     el("h2", {}, past.list.length ? "When it changed" : "Nothing was built here since the first snapshot"),
