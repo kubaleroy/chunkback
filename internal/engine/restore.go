@@ -526,10 +526,11 @@ func (e *Engine) RestoreWorld(src *Snapshot, newer bool) (*Result, string, error
 			os.RemoveAll(fresh + k)
 		}
 	}
-	if _, _, err := w.Scan(e.skip); err != nil { // to know about links
+	found, err := w.Scan(e.skip) // to know about links
+	if err != nil {
 		return nil, "", err
 	}
-	links := w.Links
+	links := found.Links
 	if err := e.export(src, fresh); err != nil {
 		clean()
 		return nil, "", err
@@ -583,7 +584,7 @@ func (e *Engine) RestoreWorld(src *Snapshot, newer bool) (*Result, string, error
 	}
 	res := &Result{Before: pre.ID, Chunks: src.Chunks}
 	for _, l := range links {
-		res.Notes = append(res.Notes, l+" was a link and is not part of the restored world")
+		res.Notes = append(res.Notes, l+" was a link. The restored world has its content in a real folder or file instead")
 	}
 	return res, aside, nil
 }
@@ -822,38 +823,4 @@ func (e *Engine) Restore(src *Snapshot, a Area) (*Result, error) {
 		return nil, err
 	}
 	return e.RestoreArea(src, a)
-}
-
-// Verify reads everything back and says which snapshots are affected by damage.
-func (e *Engine) Verify(progress func(done, total int)) ([]string, error) {
-	bad := e.Store.Verify(progress)
-	all, err := e.List()
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	hurt := map[Hash]int{}
-	for _, s := range all {
-		used, err := e.used([]*Snapshot{s})
-		if err != nil {
-			out = append(out, fmt.Sprintf("snapshot %s: %v", s.ID, err))
-			continue
-		}
-		n := 0
-		for h := range used {
-			if _, broken := bad[h]; broken || !e.Store.Has(h) {
-				n++
-				hurt[h]++
-			}
-		}
-		if n > 0 {
-			out = append(out, fmt.Sprintf("snapshot %s: %d pieces of data are damaged", s.ID, n))
-		}
-	}
-	for h, err := range bad {
-		if hurt[h] == 0 {
-			out = append(out, fmt.Sprintf("unused data: %v", err))
-		}
-	}
-	return out, nil
 }

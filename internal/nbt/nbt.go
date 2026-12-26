@@ -180,7 +180,7 @@ func (r *reader) payload(t byte, depth int) (any, error) {
 		if et == TagEnd || n > len(r.b)-r.p {
 			return nil, ErrTruncated // every element takes at least one byte
 		}
-		l := List{Type: et, Items: make([]any, 0, n)}
+		l := List{Type: et, Items: make([]any, 0, min(n, 64))} // n may be nonsense
 		for i := 0; i < n; i++ {
 			v, err := r.payload(et, depth+1)
 			if err != nil {

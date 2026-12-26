@@ -12,7 +12,7 @@ import (
 )
 
 // writeRegion makes a region file with one chunk, 0 0, full of a block.
-func writeRegion(t *testing.T, dir string, version int, block string) {
+func putRegion(t *testing.T, dir string, version int, block string) {
 	t.Helper()
 	b, err := nbt.Encode(nbt.Compound{"DataVersion": int32(version), "xPos": int32(0), "zPos": int32(0), "Status": "minecraft:full",
 		"sections": list(nbt.Compound{"Y": int8(4), "block_states": nbt.Compound{"palette": list(nbt.Compound{"Name": block})}})})
@@ -30,15 +30,15 @@ func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 func TestUpdatedLayout(t *testing.T) {
 	e := testWorld(t, 4671)
 	w := e.Opt.World
-	writeRegion(t, w, 4671, "minecraft:stone")
-	writeRegion(t, w+"_nether/DIM-1", 4671, "minecraft:netherrack")
+	putRegion(t, w, 4671, "minecraft:stone")
+	putRegion(t, w+"_nether/DIM-1", 4671, "minecraft:netherrack")
 	old := shot(t, e)
 
 	// What the update does, except that the old nether is still lying around.
 	os.RemoveAll(filepath.Join(w, "region"))
 	levelDat(t, w, 5141)
-	writeRegion(t, w+"/dimensions/minecraft/overworld", 5141, "minecraft:stone")
-	writeRegion(t, w+"/dimensions/minecraft/the_nether", 5141, "minecraft:gold_block")
+	putRegion(t, w+"/dimensions/minecraft/overworld", 5141, "minecraft:stone")
+	putRegion(t, w+"/dimensions/minecraft/the_nether", 5141, "minecraft:gold_block")
 	up := shot(t, e)
 	if up.NewChunk != 0 || up.Changed != 2 || up.Placed != 4096 {
 		t.Errorf("%+v", *up)

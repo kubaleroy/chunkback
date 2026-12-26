@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"time"
 
 	"github.com/pierrec/lz4/v4"
 )
@@ -33,7 +35,8 @@ func ParseName(name string) (x, z int, ok bool) {
 	}
 	x, e1 := strconv.Atoi(m[1])
 	z, e2 := strconv.Atoi(m[2])
-	return x, z, e1 == nil && e2 == nil
+	const far = 1 << 26 // where chunk coordinates stop fitting an int32
+	return x, z, e1 == nil && e2 == nil && name == FileName(x, z) && x >= -far && x < far && z >= -far && z < far
 }
 
 func FileName(x, z int) string { return fmt.Sprintf("r.%d.%d.mca", x, z) }
@@ -53,6 +56,7 @@ type File struct {
 	path string
 	x, z int
 	size int64
+	mod  time.Time
 	Head Header
 }
 
@@ -81,7 +85,7 @@ func (r *File) Reload() error {
 	if err != nil {
 		return err
 	}
-	r.size = st.Size()
+	r.size, r.mod = st.Size(), st.ModTime()
 	r.Head = Header{}
 	if r.size == 0 {
 		return nil
@@ -94,6 +98,26 @@ func (r *File) Reload() error {
 }
 
 func (r *File) Close() error { return r.f.Close() }
+
+// Size and ModTime are from when the header was last read.
+func (r *File) Size() int64        { return r.size }
+func (r *File) ModTime() time.Time { return r.mod }
+
+// Moved reports whether the header entry of a slot is no longer the one that
+// was read. The game writes a chunk to a free place and then changes the entry,
+// so if it has not moved, what was read before was the whole chunk.
+func (r *File) Moved(i int) (bool, error) {
+	var b [4]byte
+	for _, off := range []int{i * 4, sector + i*4} {
+		if _, err := r.f.ReadAt(b[:], int64(off)); err != nil {
+			return true, err
+		}
+		if !bytes.Equal(b[:], r.Head[off:off+4]) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 // Chunk returns the decompressed data of a slot, or nil if it is empty.
 func (r *File) Chunk(i int) ([]byte, error) {
@@ -119,7 +143,13 @@ func (r *File) Chunk(i int) ([]byte, error) {
 	comp := buf[4]
 	if comp&0x80 != 0 { // stored in its own .mcc file because it is over 1 MiB
 		cx, cz := r.x*32+(i&31), r.z*32+(i>>5)
-		ext, err := os.ReadFile(filepath.Join(filepath.Dir(r.path), fmt.Sprintf("c.%d.%d.mcc", cx, cz)))
+		p := filepath.Join(filepath.Dir(r.path), fmt.Sprintf("c.%d.%d.mcc", cx, cz))
+		if st, err := os.Stat(p); err != nil {
+			return nil, err
+		} else if st.Size() > maxChunkRaw {
+			return nil, errors.New("chunk is unreasonably large")
+		}
+		ext, err := os.ReadFile(p)
 		if err != nil {
 			return nil, err
 		}
@@ -169,6 +199,7 @@ func Decompress(kind byte, b []byte) ([]byte, error) {
 // lz4Java reads the block stream format of the lz4-java library, which is what
 // region-file-compression=lz4 writes. It is not the standard LZ4 frame format.
 func lz4Java(b []byte) ([]byte, error) {
+	const seed = 0x9747b28c
 	magic := []byte("LZ4Block")
 	var out []byte
 	for len(b) > 0 {
@@ -178,6 +209,7 @@ func lz4Java(b []byte) ([]byte, error) {
 		method := b[8] & 0xf0
 		clen := int(binary.LittleEndian.Uint32(b[9:]))
 		olen := int(binary.LittleEndian.Uint32(b[13:]))
+		sum := binary.LittleEndian.Uint32(b[17:])
 		b = b[21:]
 		if olen == 0 {
 			break
@@ -204,9 +236,36 @@ func lz4Java(b []byte) ([]byte, error) {
 		default:
 			return nil, errors.New("unknown lz4 block type")
 		}
+		if xxh32(out[len(out)-olen:], seed)&0xfffffff != sum {
+			return nil, errors.New("lz4 block does not match its checksum")
+		}
 		b = b[clen:]
 	}
 	return out, nil
+}
+
+func xxh32(b []byte, seed uint32) uint32 {
+	const p1, p2, p3, p4, p5 uint32 = 2654435761, 2246822519, 3266489917, 668265263, 374761393
+	h, n := seed+p5, uint32(len(b))
+	if len(b) >= 16 {
+		v := [4]uint32{seed + p1 + p2, seed + p2, seed, seed - p1}
+		for ; len(b) >= 16; b = b[16:] {
+			for i := range v {
+				v[i] = bits.RotateLeft32(v[i]+binary.LittleEndian.Uint32(b[i*4:])*p2, 13) * p1
+			}
+		}
+		h = bits.RotateLeft32(v[0], 1) + bits.RotateLeft32(v[1], 7) + bits.RotateLeft32(v[2], 12) + bits.RotateLeft32(v[3], 18)
+	}
+	h += n
+	for ; len(b) >= 4; b = b[4:] {
+		h = bits.RotateLeft32(h+binary.LittleEndian.Uint32(b)*p3, 17) * p4
+	}
+	for _, c := range b {
+		h = bits.RotateLeft32(h+uint32(c)*p5, 11) * p1
+	}
+	h = (h ^ h>>15) * p2
+	h = (h ^ h>>13) * p3
+	return h ^ h>>16
 }
 
 // Entry is one chunk to be written. Either Raw (decompressed NBT) is set, or
@@ -226,7 +285,7 @@ func (r *File) ReadPacked(i int) (*Entry, error) {
 		return nil, nil
 	}
 	off, n := int64(loc>>8)*sector, int64(loc&0xff)*sector
-	if off < 2*sector || off+5 > r.size {
+	if off < 2*sector || n == 0 || off+5 > r.size {
 		return nil, errors.New("chunk entry points outside the file")
 	}
 	if off+n > r.size {

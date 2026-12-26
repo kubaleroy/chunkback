@@ -204,7 +204,7 @@ A plain backup is a full copy of the world folder. Chunkback stores each version
 
 While the server runs, Chunkback asks it to save first and then reads the files without stopping it. It checks each chunk it reads and tries again if the server was just writing it. A chunk that stays unreadable keeps its last good version in the snapshot and is reported. Without RCON, a snapshot has what the server last wrote to disk, which can be some minutes old.
 
-Not included: anything outside the world folder, such as `server.properties`, plugins and mods, and symbolic links inside it.
+Not included: anything outside the world folder, such as `server.properties`, plugins and mods. Symbolic links inside it are followed; after a restore of the whole world they are real folders.
 
 ### Copies elsewhere
 

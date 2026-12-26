@@ -54,7 +54,7 @@ func newFake(t *testing.T) *fake {
 
 func (f *fake) path(rel string) string { return filepath.Join(f.e.Opt.World, filepath.FromSlash(rel)) }
 
-func fakeChunk(t *testing.T, x, z int, status, block string) []byte {
+func oneBlock(t *testing.T, x, z int, status, block string) []byte {
 	t.Helper()
 	b, err := nbt.Encode(nbt.Compound{
 		"DataVersion": int32(4671), "xPos": int32(x), "zPos": int32(z), "Status": status, "LastUpdate": int64(7), "InhabitedTime": int64(0),
@@ -76,7 +76,7 @@ func (f *fake) put(rel, status, block string, chunks ...[2]int) {
 		if c[0]>>5 != rx || c[1]>>5 != rz {
 			f.t.Fatal("chunk is not in that region")
 		}
-		out[anvil.Slot(c[0], c[1])] = &anvil.Entry{Raw: fakeChunk(f.t, c[0], c[1], status, block), Time: uint32(time.Now().Unix())}
+		out[anvil.Slot(c[0], c[1])] = &anvil.Entry{Raw: oneBlock(f.t, c[0], c[1], status, block), Time: uint32(time.Now().Unix())}
 	}
 	os.MkdirAll(filepath.Dir(f.path(rel)), 0o755)
 	if err := anvil.Write(f.path(rel), &out); err != nil {
@@ -193,15 +193,15 @@ func TestRestoreNeedsSafetySnapshot(t *testing.T) {
 	}
 }
 
-func TestLinksAreReported(t *testing.T) {
+func TestLinkedRegions(t *testing.T) {
 	f := newFake(t)
 	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
 	os.Rename(f.path("region"), f.path("../elsewhere"))
 	if err := os.Symlink("../elsewhere", f.path("region")); err != nil {
 		t.Skip(err)
 	}
-	if s := f.snap(); len(s.Problems) == 0 {
-		t.Errorf("a snapshot without the linked region folder (%d chunks) says all is fine", s.Chunks)
+	if s := f.snap(); s.Chunks != 1 {
+		t.Errorf("a snapshot of a linked region folder has %d chunks", s.Chunks)
 	}
 }
 
