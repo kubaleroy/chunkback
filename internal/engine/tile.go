@@ -25,6 +25,8 @@ type RegionKey struct {
 	X   int    `json:"x"`
 	Z   int    `json:"z"`
 	Key string `json:"k"`
+	// Which chunks of 0 to 31 it really has: west, north, east, south.
+	Box *[4]int `json:"b,omitempty"` // nil when it reaches all four sides
 }
 
 type tileSource struct {
@@ -43,6 +45,20 @@ func (t tileSource) key() string {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)[:12])
+}
+
+func (t tileSource) box() *[4]int {
+	b := [4]int{31, 31, 0, 0}
+	for i, h := range t.main.Surface {
+		if !h.IsZero() {
+			x, z := i&31, i>>5
+			b = [4]int{min(b[0], x), min(b[1], z), max(b[2], x), max(b[3], z)}
+		}
+	}
+	if b == [4]int{0, 0, 31, 31} {
+		return nil
+	}
+	return &b
 }
 
 func (e *Engine) tileSources(s *Snapshot, dim string) (map[[2]int]tileSource, error) {
@@ -87,7 +103,7 @@ func (e *Engine) Dims(s *Snapshot) (map[string][]RegionKey, error) {
 		}
 		l := []RegionKey{}
 		for p, ts := range src {
-			l = append(l, RegionKey{p[0], p[1], ts.key()})
+			l = append(l, RegionKey{p[0], p[1], ts.key(), ts.box()})
 		}
 		sort.Slice(l, func(i, j int) bool { return l[i].X < l[j].X || l[i].X == l[j].X && l[i].Z < l[j].Z })
 		out[r.Dim()] = l

@@ -565,7 +565,7 @@ func serve(a *app, _ []string) error {
 		case <-timer.C:
 		}
 		next := time.Now().Add(every)
-		s, err := a.eng.Snapshot(engine.SnapshotOptions{Reason: "schedule", SkipUnchanged: true})
+		s, err := a.eng.Snapshot(engine.SnapshotOptions{Reason: "schedule", SkipUnchanged: true, Progress: srv.Progress})
 		srv.SetError(err)
 		switch {
 		case err != nil:
