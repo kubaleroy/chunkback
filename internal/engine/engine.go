@@ -175,8 +175,8 @@ func (e *Engine) flush(used bool) (problem string) {
 	// crash here must never leave a server that no longer saves.
 	if out, err := c.Run("save-all flush"); err != nil {
 		return "the server did not finish saving: " + err.Error()
-	} else if !strings.Contains(strings.ToLower(out), "sav") {
-		return "the server's answer to save-all was unexpected: " + out
+	} else if !strings.Contains(strings.ToLower(out), "saved") {
+		return "the server did not save, so the snapshot has what was on disk: " + out
 	}
 	return ""
 }
@@ -216,7 +216,7 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	}
 	s := &Snapshot{Reason: o.Reason, Label: o.Label, Pinned: o.Pinned}
 	if p := e.flush(used); p != "" {
-		s.Problems = append(s.Problems, p)
+		s.Problems, s.stale = append(s.Problems, p), true
 	}
 	s.Time = time.Now().UTC().Truncate(time.Second)
 	if prev != nil && !s.Time.After(prev.Time) {
@@ -326,6 +326,9 @@ func (e *Engine) snapshot(o SnapshotOptions) (*Snapshot, error) {
 	regionsGone := len(tree.Regions) != len(prevRegion)
 	if o.SkipUnchanged && prev != nil && s.Changed == 0 && s.NewChunk == 0 && !filesChanged && !regionsGone && len(s.Problems) == 0 {
 		return nil, nil
+	}
+	for _, l := range w.Links {
+		s.Problems = append(s.Problems, l+" is a link, which chunkback does not follow; what it points to is not in the snapshot")
 	}
 	sort.Slice(tree.Regions, func(i, j int) bool { return tree.Regions[i].key() < tree.Regions[j].key() })
 	sort.Slice(tree.Files, func(i, j int) bool {

@@ -5,8 +5,10 @@ import (
 	"compress/gzip"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -25,16 +27,22 @@ type Area struct {
 	Z2  int    `json:"z2"`
 	Y1  int    `json:"y1"`
 	Y2  int    `json:"y2"`
+	// Height says that Y1 and Y2 count even if both are 0, which else means any height.
+	Height bool `json:"height,omitempty"`
 }
 
 func (a *Area) normalise() {
+	// Beyond the edge of any world, but small enough to calculate with.
+	for _, v := range []*int{&a.X1, &a.Z1, &a.X2, &a.Z2} {
+		*v = min(max(*v, -1<<25), 1<<25)
+	}
 	if a.X1 > a.X2 {
 		a.X1, a.X2 = a.X2, a.X1
 	}
 	if a.Z1 > a.Z2 {
 		a.Z1, a.Z2 = a.Z2, a.Z1
 	}
-	if a.Y1 == 0 && a.Y2 == 0 {
+	if a.Y1 == 0 && a.Y2 == 0 && !a.Height {
 		a.Y1, a.Y2 = -4096, 4096
 	}
 	if a.Y1 > a.Y2 {
@@ -99,19 +107,16 @@ func (e *Engine) RestoreArea(src *Snapshot, a Area) (*Result, error) {
 	if a.Y1 > -4096 || a.Y2 < 4096 {
 		return nil, errors.New("a height range only works while the server is running, with RCON set up")
 	}
-	if err := e.mustBeClosed(); err != nil {
+	release, err := e.hold()
+	if err != nil {
 		return nil, err
 	}
+	defer release()
 	pre, w, done, err := e.begin(src, fmt.Sprintf("%s %d, %d to %d, %d", a.Dim, a.X1, a.Z1, a.X2, a.Z2))
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	release, err := w.Hold()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 	cx1, cz1, cx2, cz2 := a.X1>>4, a.Z1>>4, a.X2>>4, a.Z2>>4
 	st, err := e.TreeOf(src)
 	if err != nil {
@@ -124,25 +129,27 @@ func (e *Engine) RestoreArea(src *Snapshot, a Area) (*Result, error) {
 	res := &Result{Before: pre.ID}
 	// Terrain decides which chunks take part; entities and points of interest follow.
 	take := map[[2]int]bool{}
-	for cx := cx1 >> 5; cx <= cx2>>5; cx++ {
-		for cz := cz1 >> 5; cz <= cz2>>5; cz++ {
-			sl, err := e.regionSlots(st, a.Dim, "region", cx, cz)
-			if err != nil {
-				return nil, err
-			}
-			for i := range anvil.Slots {
-				x, z := cx*32+i&31, cz*32+i>>5
-				if x < cx1 || x > cx2 || z < cz1 || z > cz2 {
-					continue
-				}
-				if sl == nil || sl.Chunk[i].IsZero() {
-					res.Missing++
-					continue
-				}
+	var regs [][2]int
+	for _, r := range st.Regions {
+		if r.Kind != "region" || r.Dim() != a.Dim || r.X < cx1>>5 || r.X > cx2>>5 || r.Z < cz1>>5 || r.Z > cz2>>5 {
+			continue
+		}
+		sl, err := e.slots(r.Tree)
+		if err != nil {
+			return nil, err
+		}
+		n := len(take)
+		for i := range anvil.Slots {
+			x, z := r.X*32+i&31, r.Z*32+i>>5
+			if x >= cx1 && x <= cx2 && z >= cz1 && z <= cz2 && !sl.Chunk[i].IsZero() {
 				take[[2]int{x, z}] = true
 			}
 		}
+		if len(take) > n {
+			regs = append(regs, [2]int{r.X, r.Z})
+		}
 	}
+	res.Missing = (cx2-cx1+1)*(cz2-cz1+1) - len(take)
 	if len(take) == 0 {
 		return nil, errors.New("that snapshot has no chunks in this area")
 	}
@@ -155,41 +162,80 @@ func (e *Engine) RestoreArea(src *Snapshot, a Area) (*Result, error) {
 			}
 		}
 	}
-	for _, kind := range world.Kinds {
-		for rx := cx1 >> 5; rx <= cx2>>5; rx++ {
-			for rz := cz1 >> 5; rz <= cz2>>5; rz++ {
-				from, err := e.regionSlots(st, a.Dim, kind, rx, rz)
-				if err != nil {
-					return nil, err
-				}
-				cur, err := e.regionSlots(pt, a.Dim, kind, rx, rz)
-				if err != nil {
-					return nil, err
-				}
-				if from == nil && cur == nil {
-					continue
-				}
-				p := filepath.Join(w.RootDir(root), filepath.FromSlash(dir), kind, anvil.FileName(rx, rz))
-				n, notes, err := e.rewrite(p, cur, func(i int) (bool, Hash, *Slots) {
-					if !take[[2]int{rx*32 + i&31, rz*32 + i>>5}] {
-						return false, Hash{}, nil
-					}
-					if from == nil {
-						return true, Hash{}, nil
-					}
-					return true, from.Chunk[i], from
-				})
-				if err != nil {
-					return nil, fmt.Errorf("%s: %w (the state before is in snapshot %s)", p, err, pre.ID)
-				}
-				res.Notes = append(res.Notes, notes...)
-				if kind == "region" {
-					res.Chunks += n
-				}
+	type work struct {
+		path      string
+		kind      string
+		rx, rz    int
+		from, cur *Slots
+	}
+	var todo []work
+	for _, q := range regs {
+		for _, kind := range world.Kinds {
+			k := work{kind: kind, rx: q[0], rz: q[1]}
+			if k.from, err = e.regionSlots(st, a.Dim, kind, k.rx, k.rz); err != nil {
+				return nil, err
 			}
+			if k.cur, err = e.regionSlots(pt, a.Dim, kind, k.rx, k.rz); err != nil {
+				return nil, err
+			}
+			if k.from == nil && k.cur == nil {
+				continue
+			}
+			k.path = filepath.Join(w.RootDir(root), filepath.FromSlash(dir), kind, anvil.FileName(k.rx, k.rz))
+			if err := saved(k.path, k.cur); err != nil {
+				return nil, fmt.Errorf("nothing was restored: %w", err)
+			}
+			todo = append(todo, k)
+		}
+	}
+	for _, k := range todo {
+		n, notes, err := e.rewrite(k.path, k.cur, func(i int) (bool, Hash, *Slots) {
+			if !take[[2]int{k.rx*32 + i&31, k.rz*32 + i>>5}] {
+				return false, Hash{}, nil
+			}
+			if k.from == nil {
+				return true, Hash{}, nil
+			}
+			return true, k.from.Chunk[i], k.from
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w. Part of the area may have been restored; the state before is in snapshot %s", k.path, err, pre.ID)
+		}
+		res.Notes = append(res.Notes, notes...)
+		if k.kind == "region" {
+			res.Chunks += n
 		}
 	}
 	return res, nil
+}
+
+// saved makes sure that a region file about to be replaced is in the snapshot
+// taken just before, whose content is cur. It is not if it is excluded.
+func saved(path string, cur *Slots) error {
+	f, err := anvil.Open(path)
+	var pe *fs.PathError
+	if os.IsNotExist(err) || err != nil && !errors.As(err, &pe) {
+		return nil // nothing there, or damaged
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for i := range anvil.Slots {
+		if cur == nil && f.Head.Loc(i) != 0 {
+			return fmt.Errorf("%s is not in the snapshot of the current state, so there would be no way back. Is it excluded in chunkback.toml?", path)
+		}
+	}
+	return nil
+}
+
+// hold keeps servers from starting on the world until release is called.
+func (e *Engine) hold() (release func(), err error) {
+	w, err := world.Open(e.Opt.World)
+	if err != nil {
+		return nil, err
+	}
+	return w.Hold()
 }
 
 func (e *Engine) mustBeClosed() error {
@@ -233,8 +279,11 @@ func (e *Engine) entry(sl *Slots, i int) (*anvil.Entry, error) {
 func (e *Engine) rewrite(path string, good *Slots, pick func(i int) (bool, Hash, *Slots)) (n int, notes []string, err error) {
 	var out [anvil.Slots]*anvil.Entry
 	f, ferr := anvil.Open(path)
+	var pe *fs.PathError
 	if ferr == nil {
 		defer f.Close()
+	} else if !os.IsNotExist(ferr) && errors.As(ferr, &pe) {
+		return 0, nil, ferr // it may well be fine, but cannot be read right now
 	} else if !os.IsNotExist(ferr) {
 		notes = append(notes, filepath.Base(path)+" was damaged and was rebuilt from the last good snapshot")
 	}
@@ -251,8 +300,8 @@ func (e *Engine) rewrite(path string, good *Slots, pick func(i int) (bool, Hash,
 			n++
 			continue
 		}
+		var rerr error
 		if ferr == nil {
-			var rerr error
 			if out[i], rerr = f.ReadPacked(i); rerr == nil {
 				continue
 			}
@@ -261,12 +310,14 @@ func (e *Engine) rewrite(path string, good *Slots, pick func(i int) (bool, Hash,
 			if out[i], err = e.entry(good, i); err != nil {
 				return n, notes, err
 			}
+		} else if rerr != nil {
+			notes = append(notes, fmt.Sprintf("slot %d of %s was damaged beyond reading and is empty now: %v", i, filepath.Base(path), rerr))
 		}
 	}
 	if f != nil {
 		f.Close() // Windows cannot replace an open file
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := anvil.MkdirAll(filepath.Dir(path)); err != nil {
 		return n, notes, err
 	}
 	return n, notes, anvil.Write(path, &out)
@@ -306,9 +357,11 @@ func (e *Engine) damaged(t *Tree) ([]Damaged, error) {
 // one are left alone. With dry it only reports.
 func (e *Engine) Repair(dry bool) ([]Damaged, *Result, error) {
 	if !dry {
-		if err := e.mustBeClosed(); err != nil {
+		release, err := e.hold()
+		if err != nil {
 			return nil, nil, err
 		}
+		defer release()
 	}
 	pre, w, done, err := e.begin(nil, "damaged chunks")
 	if err != nil {
@@ -323,11 +376,6 @@ func (e *Engine) Repair(dry bool) ([]Damaged, *Result, error) {
 	if err != nil || dry || len(bad) == 0 {
 		return bad, nil, err
 	}
-	release, err := w.Hold()
-	if err != nil {
-		return bad, nil, err
-	}
-	defer release()
 	res := &Result{Before: pre.ID}
 	for _, r := range t.Regions {
 		fix := map[int]bool{}
@@ -377,9 +425,6 @@ func (e *Engine) export(s *Snapshot, dir string) error {
 	}
 	for _, f := range t.Files {
 		p := filepath.Join(dir+f.Root, filepath.FromSlash(f.Path))
-		if !filepath.IsLocal(filepath.FromSlash(f.Path)) {
-			return fmt.Errorf("unsafe path %q in the snapshot", f.Path)
-		}
 		b, err := e.ReadFile(&f)
 		if err != nil {
 			return fmt.Errorf("%s: %w", f.Path, err)
@@ -395,9 +440,6 @@ func (e *Engine) export(s *Snapshot, dir string) error {
 	}
 	return e.each(len(t.Regions), func(k int) error {
 		r := t.Regions[k]
-		if r.Dir != "" && !filepath.IsLocal(filepath.FromSlash(r.Dir)) {
-			return fmt.Errorf("unsafe path %q in the snapshot", r.Dir)
-		}
 		p := filepath.Join(dir+r.Root, filepath.FromSlash(r.Dir), r.Kind, anvil.FileName(r.X, r.Z))
 		sl, err := e.slots(r.Tree)
 		if err != nil {
@@ -421,14 +463,21 @@ func (e *Engine) export(s *Snapshot, dir string) error {
 // RestoreWorld swaps the whole world for a snapshot. The current folder is
 // renamed, not deleted, and its new name is returned.
 func (e *Engine) RestoreWorld(src *Snapshot) (*Result, string, error) {
-	if err := e.mustBeClosed(); err != nil {
+	release, err := e.hold()
+	if err != nil {
 		return nil, "", err
 	}
+	defer release()
 	pre, w, done, err := e.begin(nil, "the whole world")
 	if err != nil {
 		return nil, "", err
 	}
 	defer done()
+	for _, r := range w.Roots {
+		if inside(r.Dir, e.Store.Dir) {
+			return nil, "", fmt.Errorf("the repository is inside the world folder and would be moved away with it. Move it out of %s first, or use chunkback export", r.Dir)
+		}
+	}
 	stamp := time.Now().Format("20060102-150405")
 	fresh, aside := w.Dir+".chunkback-new-"+stamp, w.Dir+".before-restore-"+stamp
 	clean := func() {
@@ -436,19 +485,28 @@ func (e *Engine) RestoreWorld(src *Snapshot) (*Result, string, error) {
 			os.RemoveAll(fresh + k)
 		}
 	}
+	if _, _, err := w.Scan(e.skip); err != nil { // to know about links
+		return nil, "", err
+	}
+	links := w.Links
 	if err := e.export(src, fresh); err != nil {
 		clean()
 		return nil, "", err
 	}
-	if err := e.mustBeClosed(); err != nil { // a server may have started meanwhile
-		clean()
-		return nil, "", err
+	if runtime.GOOS == "windows" { // which cannot rename a folder with an open file in it
+		release()
+		if err := e.mustBeClosed(); err != nil {
+			clean()
+			return nil, "", err
+		}
 	}
 	var swapped []string
 	undo := func(err error) (*Result, string, error) {
 		for _, k := range slices.Backward(swapped) {
 			os.Rename(w.Dir+k, fresh+k)
-			os.Rename(aside+k, w.Dir+k)
+			if e2 := os.Rename(aside+k, w.Dir+k); e2 != nil {
+				return nil, "", fmt.Errorf("%w. The previous world is in %s and could not be put back: %v", err, aside+k, e2)
+			}
 		}
 		clean()
 		return nil, "", fmt.Errorf("the world was not changed: %w", err)
@@ -457,7 +515,8 @@ func (e *Engine) RestoreWorld(src *Snapshot) (*Result, string, error) {
 	for _, r := range w.Roots {
 		keys[r.Key] = true
 	}
-	for _, k := range []string{"", "_nether", "_the_end"} {
+	// The world itself comes last: until then its lock keeps servers out.
+	for _, k := range []string{"_nether", "_the_end", ""} {
 		_, err := os.Stat(fresh + k)
 		has := err == nil
 		if !has && !keys[k] {
@@ -473,13 +532,30 @@ func (e *Engine) RestoreWorld(src *Snapshot) (*Result, string, error) {
 				matchOwner(fresh+k, st)
 			}
 			if err := os.Rename(fresh+k, w.Dir+k); err != nil {
-				os.Rename(aside+k, w.Dir+k)
+				if keys[k] {
+					swapped = append(swapped, k)
+				}
 				return undo(err)
 			}
 		}
 		swapped = append(swapped, k)
 	}
-	return &Result{Before: pre.ID, Chunks: src.Chunks}, aside, nil
+	res := &Result{Before: pre.ID, Chunks: src.Chunks}
+	for _, l := range links {
+		res.Notes = append(res.Notes, l+" was a link and is not part of the restored world")
+	}
+	return res, aside, nil
+}
+
+func inside(dir, p string) bool {
+	if a, err := filepath.Abs(p); err == nil {
+		p = a
+	}
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		p = r
+	}
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && filepath.IsLocal(rel)
 }
 
 // inventoryKeys are the parts of a player's data that a death takes away.
@@ -521,11 +597,12 @@ func (e *Engine) RestorePlayer(src *Snapshot, who string, everything bool) (*Res
 	}
 	defer done()
 	res := &Result{Before: pre.ID}
-	used, err := w.InUse()
-	if err != nil {
+	release, err := w.Hold()
+	if err == nil {
+		defer release()
+	} else if !errors.Is(err, world.ErrInUse) {
 		return nil, err
-	}
-	if used {
+	} else {
 		res.Live = true
 		c, err := e.Server()
 		if err != nil {

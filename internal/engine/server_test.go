@@ -37,7 +37,7 @@ type server struct {
 
 func (s *server) start() {
 	s.t.Helper()
-	cmd := exec.Command(*javaBin, "-Xmx2G", "-jar", *serverJar, "nogui")
+	cmd := exec.Command(*javaBin, "-Xmx1500M", "-jar", *serverJar, "nogui")
 	cmd.Dir = s.dir
 	log, _ := os.OpenFile(filepath.Join(s.dir, "out.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	cmd.Stdout, cmd.Stderr = log, log
@@ -92,14 +92,14 @@ func (s *server) want(cmd, part string) {
 	}
 }
 
-func setup(t *testing.T) (*server, *Engine) {
+func setup(t *testing.T, props ...string) (*server, *Engine) {
 	if *serverJar == "" {
 		t.Skip("no -server-jar")
 	}
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "eula.txt"), []byte("eula=true"), 0o644)
 	os.WriteFile(filepath.Join(dir, "server.properties"), fmt.Appendf(nil,
-		"online-mode=false\nenable-rcon=true\nrcon.password=test\nrcon.port=%d\nserver-port=%d\nlevel-seed=42\nview-distance=5\npause-when-empty-seconds=0\nspawn-monsters=false\n", *portBase+1, *portBase), 0o644)
+		"online-mode=false\nenable-rcon=true\nrcon.password=test\nrcon.port=%d\nserver-port=%d\nlevel-seed=42\nview-distance=5\npause-when-empty-seconds=0\nspawn-monsters=false\n%s\n", *portBase+1, *portBase, strings.Join(props, "\n")), 0o644)
 	s := &server{t: t, dir: dir}
 	s.start()
 	t.Cleanup(s.stop)
@@ -327,4 +327,150 @@ func TestServerStopped(t *testing.T) {
 			t.Log(l)
 		}
 	}
+}
+
+// The awkward cases, on a server that has gone to sleep because nobody is on it.
+func TestServerEdges(t *testing.T) {
+	s, e := setup(t, "pause-when-empty-seconds=1", "enable-command-block=true")
+	s.run("forceload add 160 160 191 191", "forceload add -32 -32 -1 -1",
+		"execute in the_nether run forceload add 0 0 15 15", "execute in the_end run forceload add 0 0 15 15")
+	time.Sleep(3 * time.Second)
+	s.run("fill 160 -64 160 191 -58 191 stone", "fill 160 -57 160 191 -50 191 air",
+		// The area below ends between the halves of these, at x 175.
+		"setblock 175 -57 165 red_bed[part=foot,facing=east]", "setblock 176 -57 165 red_bed[part=head,facing=east]",
+		"setblock 175 -57 168 chest[type=right,facing=north]{Items:[{Slot:0b,id:\"minecraft:diamond\",count:3}]}",
+		"setblock 176 -57 168 chest[type=left,facing=north]{Items:[{Slot:0b,id:\"minecraft:emerald\",count:4}]}",
+		// And at y -57, between the halves of these.
+		"setblock 170 -57 170 oak_door[half=lower]", "setblock 170 -56 170 oak_door[half=upper]",
+		"setblock 172 -57 170 sunflower[half=lower]", "setblock 172 -56 170 sunflower[half=upper]",
+		"setblock 165 -57 172 chest{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:123L}",
+		"setblock 165 -57 174 command_block{Command:\"say hello\",auto:0b}",
+		"setblock 165 -57 176 lectern[has_book=true]{Book:{id:\"minecraft:book\",count:1},Page:0}",
+		"setblock 165 -57 178 white_bed[part=foot,facing=east]", "setblock 166 -57 178 white_bed[part=head,facing=east]",
+		"setblock 168 -57 178 decorated_pot{sherds:[\"minecraft:brick\",\"minecraft:arms_up_pottery_sherd\",\"minecraft:brick\",\"minecraft:brick\"]}",
+		"setblock 168 -57 180 oak_slab[type=bottom,waterlogged=true]", "setblock 168 -57 182 glowstone",
+		// Dry blocks beside water, in one chunk and across a border.
+		"setblock 175 -59 185 oak_stairs[waterlogged=false]", "setblock 176 -59 185 water",
+		"setblock 170 -59 185 chest{Items:[{Slot:0b,id:\"minecraft:apple\",count:2}]}", "setblock 171 -59 185 water",
+		"setblock 180 -59 185 oak_fence", "setblock 180 -58 185 water",
+		"fill 160 -57 190 175 -54 190 stone",
+		"summon painting 165 -55 189 {facing:2,variant:\"minecraft:wanderer\"}", "summon painting 170 -55 189 {facing:2,variant:\"minecraft:pool\"}",
+		"summon item_frame 173 -55 189 {Facing:2b,Item:{id:\"minecraft:clock\",count:1}}",
+		"setblock -1 -63 -1 gold_block", "setblock -16 319 -16 gold_block", "setblock -32 100 -32 gold_block",
+		"execute in the_nether run fill 0 1 0 15 5 15 gold_block", "execute in the_end run setblock 3 0 3 gold_block",
+		"execute in the_nether run setblock 4 255 4 gold_block")
+	time.Sleep(2 * time.Second)
+	good := snap(t, e)
+	paintings := s.run("execute if entity @e[type=painting]")
+	poi := func(x *Snapshot) string {
+		tr, _ := e.TreeOf(x)
+		sl, _ := e.regionSlots(tr, "minecraft:overworld", "poi", 0, 0)
+		if sl == nil || sl.Chunk[anvil.Slot(10, 11)].IsZero() {
+			return ""
+		}
+		b, _ := e.Store.Get(sl.Chunk[anvil.Slot(10, 11)])
+		return fmt.Sprint(strings.Count(string(b), "minecraft:home"), strings.Count(string(b), "minecraft:librarian"))
+	}
+	if poi(good) != "1 1" {
+		t.Errorf("points of interest before: %q", poi(good))
+	}
+	s.run("fill 160 -59 184 175 -59 186 tnt", "setblock 180 -59 185 tnt", "fill 160 -57 160 191 -50 191 water", "kill @e[type=painting]", "kill @e[type=item_frame]", "kill @e[type=item]",
+		"fill -32 -64 -32 -1 -60 -1 air", "setblock -16 319 -16 air", "setblock -32 100 -32 air",
+		"execute in the_nether run fill 0 1 0 15 5 15 lava", "execute in the_nether run setblock 4 255 4 air", "execute in the_end run setblock 3 0 3 air",
+		"forceload remove all", "execute in the_nether run forceload remove all", "execute in the_end run forceload remove all")
+	rule := "gamerule sendCommandFeedback false"
+	if o, _ := s.c.Run(rule); unknownCommand(o) {
+		rule = "gamerule send_command_feedback false"
+		s.run(rule)
+	}
+	restore := func(a Area) *Result {
+		t.Helper()
+		r, err := e.Restore(good, a)
+		if err != nil {
+			t.Fatalf("%+v: %v", a, err)
+		}
+		if !r.Live || r.Differ > 0 {
+			t.Errorf("%+v: %+v", a, *r)
+		}
+		return r
+	}
+	same := func(a Area) {
+		t.Helper()
+		if n, sample := exact(t, e, good, snap(t, e), a); n != 0 {
+			t.Errorf("%+v: %d blocks differ: %v", a, n, sample)
+		}
+	}
+	// Half of everything, then the other half. Nothing may drop or duplicate.
+	half := Area{X1: 160, Z1: 160, X2: 175, Z2: 191, Y1: -64, Y2: -57}
+	restore(half)
+	if n, sample := exact(t, e, good, snap(t, e), half); n > 0 {
+		t.Error("half: ", sample)
+	}
+	restore(Area{X1: 160, Z1: 160, X2: 191, Z2: 191})
+	all := Area{X1: 160, Z1: 160, X2: 191, Z2: 191}
+	s.run("forceload add 160 160 191 191")
+	time.Sleep(2 * time.Second)
+	s.want("data get block 175 -57 168 Items[0]", "diamond")
+	s.want("data get block 176 -57 168 Items[0]", "emerald")
+	s.want("execute if block 176 -57 165 red_bed[part=head]", "passed")
+	s.want("data get block 165 -57 172 LootTable", "simple_dungeon")
+	s.want("data get block 165 -57 174 Command", "say hello")
+	s.want("data get block 165 -57 176 Book", "book")
+	if o := s.run("execute if entity @e[type=item]"); !strings.Contains(o, "failed") {
+		t.Error("items on the floor: ", o)
+	}
+	if o := s.run("execute if entity @e[type=painting]"); o != paintings {
+		t.Errorf("paintings: %s, before %s", o, paintings)
+	}
+	s.want("data get entity @e[type=item_frame,limit=1] Item.id", "clock")
+	after := snap(t, e)
+	if p := poi(after); p != "1 1" {
+		t.Errorf("points of interest afterwards: %q", p)
+	}
+	n, sample := exact(t, e, good, after, all)
+	if n > 0 {
+		t.Errorf("%d blocks differ: %v", n, sample)
+	}
+	s.run("forceload remove all")
+
+	// Negative coordinates, the lowest and highest blocks, other dimensions, chunks nobody has loaded.
+	for _, a := range []Area{{X1: -32, Z1: -32, X2: -1, Z2: -1}, {Dim: "nether", X2: 15, Z2: 15}, {Dim: "end", X2: 15, Z2: 15}} {
+		restore(a)
+		same(a)
+		s.want("execute in "+strings.TrimPrefix(withDim(a), "minecraft:")+" run forceload query", "No force")
+	}
+	// Quickly one after the other: the server remembers structures by name.
+	for i, b := range []string{"tnt", "dirt", "glass"} {
+		at := Area{X1: 160 + i, Z1: 160, X2: 160 + i, Z2: 160, Y1: -60, Y2: -60}
+		s.run("forceload add 160 160", fmt.Sprintf("setblock %d -60 160 %s", at.X1, b), "forceload remove all")
+		restore(at)
+		same(at)
+	}
+	// Two at once, and a scheduled snapshot.
+	s.run("forceload add 160 160 191 191", "fill 160 -60 160 191 -60 191 tnt", "forceload remove all")
+	errs := make(chan error, 3)
+	go func() { _, err := e.Restore(good, Area{X1: 160, Z1: 160, X2: 175, Z2: 191}); errs <- err }()
+	go func() { _, err := e.Restore(good, Area{X1: 176, Z1: 160, X2: 191, Z2: 191}); errs <- err }()
+	go func() { _, err := e.Snapshot(SnapshotOptions{Reason: "schedule"}); errs <- err }()
+	for range 3 {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	if n, sample := exact(t, e, good, snap(t, e), all); n > 0 {
+		t.Errorf("two at once: %d blocks differ: %v", n, sample)
+	}
+	s.want("tick query", "running normally")
+	if m, _ := filepath.Glob(filepath.Join(e.Opt.World, "generated", "*")); len(m) > 0 {
+		t.Error("left files behind: ", m)
+	}
+	// Outside the world border.
+	s.run("worldborder set 16", "forceload add 160 160", "setblock 161 -60 161 tnt", "forceload remove all")
+	restore(Area{X1: 160, Z1: 160, X2: 165, Z2: 165})
+	same(Area{X1: 160, Z1: 160, X2: 163, Z2: 163})
+}
+
+func withDim(a Area) string {
+	a.normalise()
+	return a.Dim
 }

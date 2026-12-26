@@ -375,6 +375,13 @@ func restore(a *app, args []string) error {
 		return err
 	}
 	when := s.Time.Local().Format("Mon 2 Jan 2006 15:04")
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		for range stop {
+			fmt.Fprintln(os.Stderr, "finishing first, so that the world is not left half restored")
+		}
+	}()
 	var res *engine.Result
 	switch {
 	case args[0] == "area" && len(args) == 7:
@@ -385,6 +392,7 @@ func restore(a *app, args []string) error {
 			}
 		}
 		if *y != "" {
+			ar.Height = true
 			if _, err := fmt.Sscanf(*y, "%d:%d", &ar.Y1, &ar.Y2); err != nil {
 				return fmt.Errorf("-y wants low:high, for example -y 60:120")
 			}

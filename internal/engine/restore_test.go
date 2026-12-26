@@ -1,0 +1,395 @@
+package engine
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kubaleroy/chunkback/internal/anvil"
+	"github.com/kubaleroy/chunkback/internal/nbt"
+	"github.com/kubaleroy/chunkback/internal/store"
+)
+
+// A small world without a game: one section of one block in every chunk.
+type fake struct {
+	t *testing.T
+	e *Engine
+}
+
+func newFake(t *testing.T) *fake {
+	t.Helper()
+	dir := t.TempDir()
+	f := &fake{t: t}
+	w := filepath.Join(dir, "world")
+	if err := os.MkdirAll(filepath.Join(w, "region"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, err := nbt.Encode(nbt.Compound{"Data": nbt.Compound{"LevelName": "fake", "DataVersion": int32(4671)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(w, "level.dat"), b, 0o644)
+	repo := filepath.Join(dir, "repo")
+	if err := store.Init(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	f.e = New(st, Options{World: w, Workers: 2, Logf: t.Logf})
+	return f
+}
+
+func (f *fake) path(rel string) string { return filepath.Join(f.e.Opt.World, filepath.FromSlash(rel)) }
+
+func fakeChunk(t *testing.T, x, z int, status, block string) []byte {
+	t.Helper()
+	b, err := nbt.Encode(nbt.Compound{
+		"DataVersion": int32(4671), "xPos": int32(x), "zPos": int32(z), "Status": status, "LastUpdate": int64(7), "InhabitedTime": int64(0),
+		"sections": nbt.List{Type: nbt.TagCompound, Items: []any{nbt.Compound{"Y": int8(4), "block_states": nbt.Compound{
+			"palette": nbt.List{Type: nbt.TagCompound, Items: []any{nbt.Compound{"Name": block}}}}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// put writes a region file in which every given chunk consists of one block.
+func (f *fake) put(rel, status, block string, chunks ...[2]int) {
+	f.t.Helper()
+	rx, rz, _ := anvil.ParseName(filepath.Base(rel))
+	var out [anvil.Slots]*anvil.Entry
+	for _, c := range chunks {
+		if c[0]>>5 != rx || c[1]>>5 != rz {
+			f.t.Fatal("chunk is not in that region")
+		}
+		out[anvil.Slot(c[0], c[1])] = &anvil.Entry{Raw: fakeChunk(f.t, c[0], c[1], status, block), Time: uint32(time.Now().Unix())}
+	}
+	os.MkdirAll(filepath.Dir(f.path(rel)), 0o755)
+	if err := anvil.Write(f.path(rel), &out); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fake) snap() *Snapshot {
+	f.t.Helper()
+	s, err := f.e.Snapshot(SnapshotOptions{Reason: "test", Full: true})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return s
+}
+
+func (f *fake) block(rel string, cx, cz int) string {
+	f.t.Helper()
+	r, err := anvil.Open(f.path(rel))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer r.Close()
+	b, err := r.Chunk(anvil.Slot(cx, cz))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, n := range []string{"stone", "tnt", "dirt"} {
+		if strings.Contains(string(b), "minecraft:"+n) {
+			return n
+		}
+	}
+	return ""
+}
+
+const r00 = "region/r.0.0.mca"
+
+func TestRestoreHugeArea(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	good := f.snap()
+	f.put(r00, "full", "minecraft:tnt", [2]int{1, 1})
+	for _, a := range []Area{
+		{X1: -30_000_000, Z1: -30_000_000, X2: 30_000_000, Z2: 30_000_000},
+		{X1: -1 << 63, Z1: -1 << 63, X2: 1<<63 - 1, Z2: 1<<63 - 1},
+	} {
+		done := make(chan error, 1)
+		go func() {
+			res, err := f.e.RestoreArea(good, a)
+			if err == nil && res.Chunks != 1 {
+				err = errors.New("not restored")
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a big area takes for ever")
+		}
+		if b := f.block(r00, 1, 1); b != "stone" {
+			t.Error("got ", b)
+		}
+	}
+	// 2^32 by 2^32 chunks are 0 chunks after an overflow.
+	f.e.Opt.RCON = "127.0.0.1:1"
+	if _, err := f.e.RestoreLive(good, Area{X2: 1<<36 - 1, Z2: 1<<36 - 1}); err == nil || !strings.Contains(err.Error(), "at most") {
+		t.Error("the limit for a running server was bypassed: ", err)
+	}
+}
+
+func TestHeightZeroIsNotEverything(t *testing.T) {
+	a := Area{Height: true}
+	if a.normalise(); a.Y1 != 0 || a.Y2 != 0 {
+		t.Errorf("y 0 to 0 became %d to %d", a.Y1, a.Y2)
+	}
+	a = Area{}
+	if a.normalise(); a.Y1 != -4096 || a.Y2 != 4096 {
+		t.Errorf("no height became %d to %d", a.Y1, a.Y2)
+	}
+}
+
+// A region file that cannot be opened is not damaged. Rebuilding it from the
+// last snapshot would throw away what the snapshot could not read.
+func TestUnreadableRegionIsNotReplaced(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1}, [2]int{9, 9})
+	good := f.snap()
+	os.Remove(f.path(r00))
+	if err := os.Symlink("r.0.0.mca", f.path(r00)); err != nil { // fails to open, with any user
+		t.Skip(err)
+	}
+	if _, _, err := f.e.rewrite(f.path(r00), nil, func(int) (bool, Hash, *Slots) { return false, Hash{}, nil }); err == nil {
+		t.Error("replaced a file that could not be opened")
+	}
+	_ = good
+}
+
+// Chunks that the safety snapshot does not have, because they are excluded or
+// behind a link, must not be overwritten: there would be no way back.
+func TestRestoreNeedsSafetySnapshot(t *testing.T) {
+	f := newFake(t)
+	f.put("DIM-1/"+r00, "full", "minecraft:stone", [2]int{1, 1})
+	good := f.snap()
+	f.put("DIM-1/"+r00, "full", "minecraft:tnt", [2]int{1, 1})
+	f.e.Opt.Exclude = []string{"DIM-1"}
+	if _, err := f.e.RestoreArea(good, Area{Dim: "nether", X1: 16, Z1: 16, X2: 20, Z2: 20}); err == nil {
+		t.Error("restored over chunks that are in no snapshot")
+	}
+	if b := f.block("DIM-1/"+r00, 1, 1); b != "tnt" {
+		t.Error("got ", b)
+	}
+}
+
+func TestLinksAreReported(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	os.Rename(f.path("region"), f.path("../elsewhere"))
+	if err := os.Symlink("../elsewhere", f.path("region")); err != nil {
+		t.Skip(err)
+	}
+	if s := f.snap(); len(s.Problems) == 0 {
+		t.Errorf("a snapshot without the linked region folder (%d chunks) says all is fine", s.Chunks)
+	}
+}
+
+func TestRestoreWorldKeepsRepository(t *testing.T) {
+	f := newFake(t)
+	repo := f.path("backups")
+	if err := store.Init(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	f.e.Store = st
+	good := f.snap()
+	f.e.RestoreWorld(good)
+	if _, err := os.Stat(filepath.Join(repo, "chunkback.json")); err != nil {
+		t.Error("the repository went away with the old world: ", err)
+	}
+}
+
+func TestRestoreWorld(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	os.MkdirAll(f.path("datapacks/mine"), 0o755)
+	os.WriteFile(f.path("datapacks/mine/pack.mcmeta"), []byte("{}"), 0o644)
+	good := f.snap()
+	f.put(r00, "full", "minecraft:tnt", [2]int{1, 1})
+	os.Remove(f.path("datapacks/mine/pack.mcmeta"))
+	os.WriteFile(f.path("new.txt"), []byte("new"), 0o644)
+	_, aside, err := f.e.RestoreWorld(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := f.block(r00, 1, 1); b != "stone" {
+		t.Error("got ", b)
+	}
+	if _, err := os.Stat(f.path("datapacks/mine/pack.mcmeta")); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(filepath.Join(aside, "new.txt")); err != nil {
+		t.Error(err)
+	}
+}
+
+// A repository can come from somebody else.
+func TestSnapshotPathsStayInside(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	good := f.snap()
+	tree, err := f.e.TreeOf(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*Tree){
+		"root of a file":   func(t *Tree) { t.Files[0].Root = "/../evil" },
+		"path of a file":   func(t *Tree) { t.Files[0].Path = "../evil" },
+		"root of a region": func(t *Tree) { t.Regions[0].Root = "/../evil" },
+		"dir of a region":  func(t *Tree) { t.Regions[0].Dir = "../evil" },
+		"kind of a region": func(t *Tree) { t.Regions[0].Kind = "../evil" },
+	} {
+		b, _ := json.Marshal(tree)
+		bad := &Tree{}
+		json.Unmarshal(b, bad)
+		change(bad)
+		b, _ = json.Marshal(bad)
+		w := f.e.Store.NewWriter()
+		s := *good
+		s.Tree, _ = w.Put(b, Hash{})
+		if err := w.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.e.Export(&s, filepath.Join(t.TempDir(), "out")); err == nil {
+			t.Error("exported outside the folder: ", name)
+		}
+	}
+}
+
+// console is a stand-in for a server's RCON. answer returns false to hang up.
+func console(t *testing.T, answer func(cmd string) (string, bool)) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				for {
+					var n [4]byte
+					if _, err := io.ReadFull(c, n[:]); err != nil {
+						return
+					}
+					b := make([]byte, binary.LittleEndian.Uint32(n[:]))
+					if _, err := io.ReadFull(c, b); err != nil {
+						return
+					}
+					kind, out, ok := uint32(2), "", true
+					if b[4] == 2 {
+						kind = 0
+						if out, ok = answer(string(b[8 : len(b)-2])); !ok {
+							return
+						}
+					}
+					r := binary.LittleEndian.AppendUint32(nil, uint32(10+len(out)))
+					r = append(r, b[:4]...)
+					r = binary.LittleEndian.AppendUint32(r, kind)
+					r = append(append(r, out...), 0, 0)
+					c.Write(r)
+				}
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+func TestLiveCleansUpAfterLostConnection(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	good := f.snap()
+	f.put(r00, "full", "minecraft:water", [2]int{1, 1})
+	var mu sync.Mutex
+	frozen, forced := false, false
+	f.e.Opt.RCON = console(t, func(cmd string) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case cmd == "tick query":
+			return "The game is running normally", true
+		case cmd == "tick freeze":
+			frozen = true
+			return "The game is frozen", true
+		case cmd == "tick unfreeze":
+			frozen = false
+		case strings.Contains(cmd, "forceload query"):
+			return "Chunk at [1, 1] in minecraft:overworld is not marked for force loading", true
+		case strings.Contains(cmd, "forceload add"):
+			forced = true
+		case strings.Contains(cmd, "forceload remove"):
+			forced = false
+		case strings.Contains(cmd, "place template"):
+			return "", false
+		}
+		return "ok", true
+	})
+	if _, err := f.e.RestoreLive(good, Area{X1: 16, Z1: 16, X2: 31, Z2: 31}); err == nil {
+		t.Error("no error")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if frozen {
+		t.Error("the game is still frozen")
+	}
+	if forced {
+		t.Error("the chunk is still forced")
+	}
+}
+
+// Chunks at the edge of the explored world are saved half generated. Placing
+// those would cut holes into what the game has generated since.
+func TestLiveLeavesUnfinishedChunks(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "structure_starts", "minecraft:air", [2]int{1, 1})
+	good := f.snap()
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	placed := false
+	f.e.Opt.RCON = console(t, func(cmd string) (string, bool) {
+		placed = placed || strings.Contains(cmd, "place template")
+		return "Loaded template", true
+	})
+	f.e.RestoreLive(good, Area{X1: 16, Z1: 16, X2: 31, Z2: 31})
+	if placed {
+		t.Error("finished terrain was replaced by an unfinished chunk")
+	}
+}
+
+func TestLiveUnknownDimension(t *testing.T) {
+	f := newFake(t)
+	f.put(r00, "full", "minecraft:stone", [2]int{1, 1})
+	good := f.snap()
+	f.e.Opt.RCON = console(t, func(string) (string, bool) { return "ok", true })
+	if res, err := f.e.RestoreLive(good, Area{Dim: "overwrold", X2: 31, Z2: 31}); err == nil {
+		t.Errorf("a dimension that does not exist is fine: %v", res.Notes)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/kubaleroy/chunkback/internal/anvil"
 	"github.com/kubaleroy/chunkback/internal/nbt"
@@ -30,6 +31,7 @@ type Root struct {
 type World struct {
 	Dir   string
 	Roots []Root
+	Links []string // symbolic links found by Scan, which it does not follow
 }
 
 // Open checks that dir holds a Java Edition world.
@@ -100,6 +102,7 @@ type PlainFile struct {
 
 // Scan lists the files of the world. skip decides on paths relative to a root.
 func (w *World) Scan(skip func(rel string) bool) (regions []RegionFile, files []PlainFile, err error) {
+	w.Links = nil
 	for _, r := range w.Roots {
 		err = filepath.WalkDir(r.Dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
@@ -126,6 +129,9 @@ func (w *World) Scan(skip func(rel string) bool) (regions []RegionFile, files []
 				return nil
 			}
 			name := d.Name()
+			if d.Type()&os.ModeSymlink != 0 {
+				w.Links = append(w.Links, p)
+			}
 			if !d.Type().IsRegular() || name == "session.lock" || strings.HasPrefix(name, ".chunkback-") || strings.HasSuffix(name, ".tmp") {
 				return nil
 			}
@@ -268,10 +274,23 @@ func (w *World) Names() map[string]string {
 	return out
 }
 
+// held are the session locks this process has. Closing any descriptor of a file
+// drops all of the process's POSIX locks on it, so a held one is never opened again.
+var (
+	heldMu sync.Mutex
+	held   = map[string]bool{}
+)
+
 // InUse reports whether a running game or server has the world open.
 func (w *World) InUse() (bool, error) {
+	heldMu.Lock()
+	defer heldMu.Unlock()
+	return w.inUse()
+}
+
+func (w *World) inUse() (bool, error) {
 	p := filepath.Join(w.Dir, "session.lock")
-	if _, err := os.Stat(p); os.IsNotExist(err) {
+	if _, err := os.Stat(p); os.IsNotExist(err) || held[p] {
 		return false, nil
 	}
 	return lockedByOther(p)
@@ -280,23 +299,40 @@ func (w *World) InUse() (bool, error) {
 // Hold takes the world's session lock, so that no server can start on it while
 // it is being changed. It fails if one is running.
 func (w *World) Hold() (release func(), err error) {
-	used, err := w.InUse()
+	heldMu.Lock()
+	defer heldMu.Unlock()
+	p := filepath.Join(w.Dir, "session.lock")
+	if held[p] {
+		return nil, errors.New("chunkback is already changing this world")
+	}
+	used, err := w.inUse()
 	if err != nil {
 		return nil, err
 	}
 	if used {
 		return nil, ErrInUse
 	}
-	p := filepath.Join(w.Dir, "session.lock")
+	_, had := os.Stat(p)
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
+	}
+	if st, err := os.Stat(w.Dir); err == nil && had != nil {
+		anvil.CopyOwner(p, st)
 	}
 	if err := lockFile(f); err != nil {
 		f.Close()
 		return nil, ErrInUse
 	}
-	return func() { f.Close() }, nil
+	held[p] = true
+	return func() {
+		heldMu.Lock()
+		defer heldMu.Unlock()
+		if held[p] {
+			f.Close()
+			delete(held, p)
+		}
+	}, nil
 }
 
 var ErrInUse = errors.New("the world is open in a running server or game")
