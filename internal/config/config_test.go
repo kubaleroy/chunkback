@@ -20,7 +20,8 @@ func write(t *testing.T, name, text string) string {
 
 func TestLoad(t *testing.T) {
 	dir := t.TempDir()
-	p := write(t, filepath.Join(dir, "chunkback.toml"), "world = \"świat\"\nrepo = \"/abs/repo\"\nevery = \"1h\"\nexclude = [\"a\"]\n[keep]\nweekly = \"52w\"\n")
+	abs := filepath.Join(t.TempDir(), "repo")
+	p := write(t, filepath.Join(dir, "chunkback.toml"), "world = \"świat\"\nrepo = '"+abs+"'\nevery = \"1h\"\nexclude = [\"a\"]\n[keep]\nweekly = \"52w\"\n")
 	t.Setenv("CHUNKBACK_EVERY", "5m")
 	t.Setenv("CHUNKBACK_ALLOW_RESTORE", "true")
 	t.Setenv("CHUNKBACK_HOSTS", "a.example, b.example")
@@ -28,7 +29,7 @@ func TestLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.World != filepath.Join(dir, "świat") || c.Repo != "/abs/repo" || !c.Restore || len(c.Hosts) != 2 || len(c.Exclude) != 1 {
+	if c.World != filepath.Join(dir, "świat") || c.Repo != abs || !c.Restore || len(c.Hosts) != 2 || len(c.Exclude) != 1 {
 		t.Errorf("%+v", c)
 	}
 	if d, err := c.Interval(); d != 5*time.Minute || err != nil {

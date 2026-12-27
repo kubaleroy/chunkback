@@ -19,6 +19,7 @@ import (
 	"github.com/kubaleroy/chunkback/internal/anvil"
 	"github.com/kubaleroy/chunkback/internal/nbt"
 	"github.com/kubaleroy/chunkback/internal/rcon"
+	"github.com/kubaleroy/chunkback/internal/share"
 	"github.com/kubaleroy/chunkback/internal/store"
 	"github.com/kubaleroy/chunkback/internal/world"
 )
@@ -824,7 +825,7 @@ func (e *Engine) readFile(pf world.PlainFile, old File, trust bool, wr *store.Wr
 		if trust && !whole && old.Size > partSize && st.Size() == old.Size && st.ModTime().UnixMilli() == old.MTime && time.Since(st.ModTime()) > time.Minute && e.allStored(old.Parts) {
 			return old, nil, nil
 		}
-		in, err := os.Open(pf.Path)
+		in, err := share.Open(pf.Path)
 		if err != nil {
 			return f, nil, err
 		}

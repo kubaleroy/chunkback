@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/pierrec/lz4/v4"
+
+	"github.com/kubaleroy/chunkback/internal/share"
 )
 
 const (
@@ -67,7 +69,7 @@ func Open(path string) (*File, error) {
 	if !ok {
 		return nil, fmt.Errorf("%s: not a region file name", path)
 	}
-	f, err := os.Open(path)
+	f, err := share.Open(path)
 	if err != nil {
 		return nil, err
 	}

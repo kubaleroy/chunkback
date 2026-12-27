@@ -160,6 +160,7 @@ func TestOversizedChunk(t *testing.T) {
 		t.Fatalf("%+v %v", pk, err)
 	}
 	es[Slot(-31, 5)] = pk
+	f.Close() // Windows cannot replace an open file
 	if err := Write(p, &es); err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -316,8 +317,8 @@ func TestSplitWorldBehindLinks(t *testing.T) {
 }
 
 func TestUnreadable(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can read everything")
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("no way to make a file unreadable")
 	}
 	e, w := fakeWorld(t)
 	os.WriteFile(filepath.Join(w, "scoreboard.dat"), []byte("x"), 0o644)
@@ -339,7 +340,11 @@ func TestUnreadable(t *testing.T) {
 
 func TestNamesOutsideASCII(t *testing.T) {
 	e, w := fakeWorld(t)
-	for _, n := range []string{"datapacks/żółć 🏰/pack.mcmeta", "datapacks/a|b/x", "r.0.0.mca", "region/r.00.0.mca", "region/r.0.0.mca.bak"} {
+	odd := "datapacks/a|b/x"
+	if runtime.GOOS == "windows" {
+		odd = "datapacks/a b/x" // | is not allowed there
+	}
+	for _, n := range []string{"datapacks/żółć 🏰/pack.mcmeta", odd, "r.0.0.mca", "region/r.00.0.mca", "region/r.0.0.mca.bak"} {
 		os.MkdirAll(filepath.Dir(filepath.Join(w, n)), 0o755)
 		if err := os.WriteFile(filepath.Join(w, n), []byte(n), 0o644); err != nil {
 			t.Fatal(err)

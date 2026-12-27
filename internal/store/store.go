@@ -27,6 +27,8 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/kubaleroy/chunkback/internal/share"
 )
 
 // Hash names a blob: the first 16 bytes of the SHA-256 of its content.
@@ -291,7 +293,7 @@ func (s *Store) readAt(p *pack, b []byte, off int64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.f == nil {
-		f, err := os.Open(filepath.Join(s.Dir, "packs", p.name))
+		f, err := share.Open(filepath.Join(s.Dir, "packs", p.name))
 		if err != nil {
 			return err
 		}
@@ -341,7 +343,7 @@ func (s *Store) loadPack(p *pack, into map[Hash]loc) error {
 
 // scan rebuilds the index of a pack from its records, as far as they go.
 func (s *Store) scan(p *pack, into map[Hash]loc) error {
-	f, err := os.Open(filepath.Join(s.Dir, "packs", p.name))
+	f, err := share.Open(filepath.Join(s.Dir, "packs", p.name))
 	if err != nil {
 		return err
 	}
@@ -398,7 +400,7 @@ func (l loc) appendHead(b []byte, h Hash) []byte {
 const footTail = 32 + 4 + 8
 
 func (s *Store) loadIndex(p *pack, into map[Hash]loc) error {
-	f, err := os.Open(filepath.Join(s.Dir, "packs", p.name))
+	f, err := share.Open(filepath.Join(s.Dir, "packs", p.name))
 	if err != nil {
 		return err
 	}

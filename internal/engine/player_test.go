@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -135,7 +136,7 @@ func TestRestorePlayerFiles(t *testing.T) {
 	if c := read(); len(c.Items("Inventory")) != 1 || c.Int("XpLevel") != 1 || c["Health"] != float32(7) {
 		t.Error(c)
 	}
-	if st, _ := os.Stat(file); st.Mode().Perm() != 0o600 {
+	if st, _ := os.Stat(file); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Error("permissions changed to ", st.Mode())
 	}
 
