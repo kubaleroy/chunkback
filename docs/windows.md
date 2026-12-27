@@ -1,6 +1,6 @@
 # Chunkback on Windows
 
-The Windows program is built and its code is checked by the compiler, but it has not been run on a real Windows machine yet. Try it on a copy of your world first.
+The automatic tests pass on Windows, but with made-up worlds: it has not been tried next to a real Minecraft server there yet. Try it on a copy of your world first.
 
 1. Put `chunkback-windows-amd64.exe` into the server's folder and rename it to `chunkback.exe`.
 2. In a terminal in that folder: `.\chunkback.exe init world`, then `.\chunkback.exe snapshot`.

@@ -1,5 +1,7 @@
 # Chunkback
 
+> **Made with AI:** Unfortunately, this project was largely made by an AI, Anthropic's Claude Opus 5.6, and not written by hand by a person. I know some people are strongly against that, and I'm sorry if that includes you. I'd rather be open about it.
+
 Chunkback takes a snapshot of a Minecraft Java Edition world every few minutes and stores only what changed. It shows the snapshots on a web map with a time slider, lists what was built or removed, and can put back one area, one player or the whole world.
 
 It is a single program that runs next to the server. It is not a mod or a plugin, and players do not need anything.
