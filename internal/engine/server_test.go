@@ -24,6 +24,7 @@ import (
 var (
 	serverJar = flag.String("server-jar", "", "vanilla server jar")
 	javaBin   = flag.String("java", "java", "java to run it with")
+	srvFiles  = flag.String("server-files", "", "folder copied into the server's folder first, with mods, libraries or a cache")
 	portBase  = flag.Int("port", 25800, "first of two free ports")
 )
 
@@ -102,9 +103,15 @@ func setup(t *testing.T, props ...string) (*server, *Engine) {
 	os.WriteFile(filepath.Join(dir, "eula.txt"), []byte("eula=true"), 0o644)
 	os.WriteFile(filepath.Join(dir, "server.properties"), fmt.Appendf(nil,
 		"online-mode=false\nenable-rcon=true\nrcon.password=test\nrcon.port=%d\nserver-port=%d\nlevel-seed=42\nwhite-list=false\nview-distance=5\npause-when-empty-seconds=0\nspawn-monsters=false\n%s\n", *portBase+1, *portBase, strings.Join(props, "\n")), 0o644)
+	if *srvFiles != "" {
+		if err := os.CopyFS(dir, os.DirFS(*srvFiles)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s := &server{t: t, dir: dir, jar: *serverJar, java: *javaBin}
 	s.start()
 	t.Cleanup(s.stop)
+	s.run("save-all flush") // a new Paper world has no level.dat before its first save
 	repo := filepath.Join(dir, "repo")
 	if err := store.Init(repo); err != nil {
 		t.Fatal(err)
@@ -514,8 +521,8 @@ func (s *server) decorations(e *Engine) {
 	for _, tag := range []string{"stolen", "empty", "same", "robbed", "moved", "away", "text", "item"} {
 		s.want("execute if entity @e[tag="+tag+"]", "ount: 1")
 	}
-	if n := len(s.run("data get entity @e[tag=stolen,limit=1] Item")); n < 1800 {
-		t.Error("the stolen item is not complete: ", n)
+	for _, k := range []string{"a", "b"} {
+		s.want("data get entity @e[tag=stolen,limit=1] Item.components.minecraft:custom_data."+k, long)
 	}
 	if o, _ := s.c.Run("data get entity @e[tag=empty,limit=1] Item"); strings.Contains(o, "dirt") {
 		t.Error(o)

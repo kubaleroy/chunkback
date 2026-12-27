@@ -30,7 +30,7 @@ func TestServerSplit(t *testing.T) {
 	alice := s.join("Alice")
 	s.run("tp Alice 36 170 36")
 	s.outfit("Alice")
-	want := s.belongings("Alice")
+	want := s.belongings(e, alice.uuid)
 	s.leave(alice)
 	time.Sleep(2 * time.Second)
 	s.stop()
@@ -90,7 +90,7 @@ func TestServerSplit(t *testing.T) {
 			s.want("execute in "+d+" if block 3 100 3 gold_block", "passed")
 		}
 		alice := s.join("Alice")
-		s.same(what, s.belongings("Alice"), want, "Inventory", "equipment", "EnderItems", "XpLevel")
+		s.same(what, s.belongings(e, alice.uuid), want, "Inventory", "equipment", "EnderItems", "XpLevel")
 		s.leave(alice)
 		s.stop()
 		split()

@@ -9,6 +9,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/kubaleroy/chunkback/internal/nbt"
+	"github.com/kubaleroy/chunkback/internal/world"
 )
 
 func (s *server) outfit(name string) {
@@ -34,12 +38,24 @@ func (s *server) outfit(name string) {
 	s.run("xp set "+name+" 30 levels", "effect give "+name+" speed 100000 1")
 }
 
-func (s *server) belongings(name string) map[string]string {
+// belongings are read from the file, because Paper cuts long answers short.
+func (s *server) belongings(e *Engine, uuid string) map[string]string {
 	s.t.Helper()
+	s.run("save-all flush")
+	b, err := os.ReadFile(playerFile(e, uuid))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if b, err = world.Gunzip(b); err != nil {
+		s.t.Fatal(err)
+	}
+	d, err := nbt.Decode(b)
+	if err != nil {
+		s.t.Fatal(err)
+	}
 	m := map[string]string{}
 	for _, k := range []string{"Inventory", "equipment", "EnderItems", "XpLevel"} {
-		_, v, _ := strings.Cut(s.run("data get entity "+name+" "+k), "entity data: ")
-		m[k] = v
+		m[k] = fmt.Sprintf("%#v", d.Root[k])
 	}
 	return m
 }
@@ -82,7 +98,7 @@ func TestServerPlayers(t *testing.T) {
 	alice := s.join("Alice")
 	s.run("tp Alice 8 200 8")
 	s.outfit("Alice")
-	want := s.belongings("Alice")
+	want := s.belongings(e, alice.uuid)
 	rich := snap(t, e)
 
 	v, err := e.ViewPlayer(rich, "aLICE")
@@ -146,23 +162,22 @@ func TestServerPlayers(t *testing.T) {
 	// Online, alive and on the death screen.
 	refused("online", "is online", rich, false)
 	refused("online", "is online", rich, true)
-	s.same("online", s.belongings("Alice"), want, "Inventory", "equipment", "EnderItems", "XpLevel")
+	s.same("online", s.belongings(e, alice.uuid), want, "Inventory", "equipment", "EnderItems", "XpLevel")
 
 	// Only the inventory, with the server running.
 	s.run("clear Alice", "xp set Alice 2 levels", "item replace entity Alice enderchest.0 with dirt 3", "give Alice apple 5", "effect clear Alice", "tp Alice 30 200 30")
-	poor := s.belongings("Alice")
+	poor := s.belongings(e, alice.uuid)
 	s.leave(alice)
 	res := restore(rich, false)
 	if !res.Live {
 		t.Error("not marked as live")
 	}
 	alice = s.join("Alice")
-	now := s.belongings("Alice")
+	now := s.belongings(e, alice.uuid)
 	s.same("inventory", now, want, "Inventory", "equipment", "XpLevel")
 	s.same("inventory", now, poor, "EnderItems")
 	s.want("data get entity Alice Pos", "[30.5d")
-	s.want("data get entity Alice", "Health")
-	if strings.Contains(s.run("data get entity Alice"), "active_effects") {
+	if strings.Contains(s.run("data get entity Alice active_effects"), "entity data") {
 		t.Error("the effects came back too")
 	}
 
@@ -174,11 +189,11 @@ func TestServerPlayers(t *testing.T) {
 	}
 	restore(pre, false)
 	alice = s.join("Alice")
-	s.same("undo", s.belongings("Alice"), poor, "Inventory", "equipment", "EnderItems", "XpLevel")
+	s.same("undo", s.belongings(e, alice.uuid), poor, "Inventory", "equipment", "EnderItems", "XpLevel")
 	s.leave(alice)
 	restore(rich, true)
 	alice = s.join("Alice")
-	s.same("everything", s.belongings("Alice"), want, "Inventory", "equipment", "EnderItems", "XpLevel")
+	s.same("everything", s.belongings(e, alice.uuid), want, "Inventory", "equipment", "EnderItems", "XpLevel")
 	s.want("data get entity Alice Pos", "[8.5d")
 	s.want("data get entity Alice active_effects", "minecraft:speed")
 
@@ -192,15 +207,16 @@ func TestServerPlayers(t *testing.T) {
 	alice = s.join("Alice")
 	alice.respawn()
 	s.want("data get entity Alice Health", "20.0f")
-	s.same("dead, everything", s.belongings("Alice"), want, "Inventory", "equipment", "EnderItems", "XpLevel")
+	s.same("dead, everything", s.belongings(e, alice.uuid), want, "Inventory", "equipment", "EnderItems", "XpLevel")
 	s.run("kill Alice", "kill @e[type=item]", "kill @e[type=experience_orb]")
-	alice.respawn()
-	for i := 0; i < 50 && !strings.Contains(s.run("data get entity Alice Health"), "20.0f"); i++ {
+	for i := 0; i < 20 && !strings.Contains(s.run("data get entity Alice Health"), "20.0f"); i++ {
+		alice.respawn()
+		time.Sleep(200 * time.Millisecond)
 	}
 	s.leave(alice)
 	restore(rich, false)
 	alice = s.join("Alice")
-	s.same("after respawning", s.belongings("Alice"), want, "Inventory", "equipment", "XpLevel")
+	s.same("after respawning", s.belongings(e, alice.uuid), want, "Inventory", "equipment", "XpLevel")
 
 	// With the server stopped, by UUID.
 	s.run("clear Alice")
@@ -213,7 +229,7 @@ func TestServerPlayers(t *testing.T) {
 	bobless := rich
 	s.start()
 	alice = s.join("Alice")
-	s.same("stopped", s.belongings("Alice"), want, "Inventory", "equipment", "EnderItems", "XpLevel")
+	s.same("stopped", s.belongings(e, alice.uuid), want, "Inventory", "equipment", "EnderItems", "XpLevel")
 	s.leave(alice)
 	p := playerFile(e, alice.uuid)
 	os.Remove(p)
@@ -221,7 +237,7 @@ func TestServerPlayers(t *testing.T) {
 	refused("no file", "no current data", bobless, false)
 	restore(rich, true)
 	alice = s.join("Alice")
-	s.same("file was gone", s.belongings("Alice"), want, "Inventory", "equipment", "EnderItems", "XpLevel")
+	s.same("file was gone", s.belongings(e, alice.uuid), want, "Inventory", "equipment", "EnderItems", "XpLevel")
 	if _, err := e.RestorePlayer(rich, "Bob", true); err == nil {
 		t.Error("restored somebody who is not in the snapshot")
 	}

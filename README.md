@@ -13,8 +13,9 @@ The same map on a phone: [docs/phone.png](docs/phone.png)
 ## Before you start
 
 - Only **Java Edition** worlds in the **Anvil** format (`.mca` files). Bedrock Edition does not work.
-- Tested on real vanilla servers of **26.4.1** and **1.21.11**. Other versions may work, but nobody has checked. The separate `world_nether` and `world_the_end` folders that Paper uses are read and restored, but this was not tested on a real Paper server. Modded worlds were not tested either.
-- Restoring into a running server needs RCON and the `/place template` command, which came with Minecraft 1.19.
+- **Minecraft 1.16 or newer.** Snapshots, the map and restoring with the server stopped work from 1.16, restoring into a running server from 1.19 (it needs RCON and the `/place template` command). Worlds from before 1.16 can only be looked at and exported.
+- Tested on real servers: vanilla 1.16.5, 1.19, 1.21.11 and 26.4.1; Paper 1.21.11 and 26.4.1; Fabric 26.4.1, also with Lithium, C2ME and FerriteCore and with a mod that adds a block and a dimension. The versions in between and other mods were not tried.
+- Before 1.20.3 the game cannot be frozen during a restore. If water or lava keeps flowing into the area from outside, some of it can stay behind. Chunkback says so.
 - **It does not replace a copy on another machine.** See [Copies elsewhere](#copies-elsewhere).
 
 ## Quick start with Docker
@@ -239,6 +240,6 @@ go test -tags server ./internal/engine -run Server -server-jar server.jar -java 
 scripts/build.sh
 ```
 
-The second line runs the tests against a real server. The third builds Linux, Windows and macOS programs into `dist/`. The macOS ones have only been compiled, never run.
+The second line runs the tests against a real server. `-server-files folder` copies a folder into the server first, for example with mods. `TestServerMod` needs Fabric and the small mod in `internal/engine/testdata/mod`. The third builds Linux, Windows and macOS programs into `dist/`. The macOS ones have only been compiled, never run.
 
 [MIT license](LICENSE)

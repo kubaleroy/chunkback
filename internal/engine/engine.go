@@ -791,10 +791,14 @@ func (e *Engine) stored(s *Slots, i int) bool {
 }
 
 // wiped tells a region file whose header was lost from one whose chunks the
-// game removed one by one, which leaves the time in the header.
+// game removed one by one, which leaves the time in the header. The time only
+// has seconds, so a chunk can go in the second it was last written.
 func wiped(f *anvil.File, prev *Slots) bool {
 	for i := range anvil.Slots {
-		if f.Head.Loc(i) != 0 || !prev.Chunk[i].IsZero() && f.Head.Time(i) > prev.Time[i] {
+		if f.Head.Loc(i) != 0 {
+			return false
+		}
+		if t := f.Head.Time(i); !prev.Chunk[i].IsZero() && t != 0 && (t > prev.Time[i] || t == prev.Time[i] && f.ModTime().Unix() <= int64(t)+1) {
 			return false
 		}
 	}

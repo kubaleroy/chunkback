@@ -540,3 +540,51 @@ func TestDecorations(t *testing.T) {
 		}
 	}
 }
+
+// Paper adds the age to every entity, and turns come back as -450 degrees.
+func TestSameFrameOnPaper(t *testing.T) {
+	frame := func(age, turn float32, item string) entity {
+		return entity{nbt: nbt.Compound{"id": "minecraft:item_frame", "Spigot.ticksLived": int32(age), "Paper.SpawnReason": item,
+			"Rotation": nbt.List{Type: 5, Items: []any{turn, float32(0)}}, "Item": nbt.Compound{"id": item}}}
+	}
+	if !frame(45, 270, "clock").sameContents(frame(0, -450, "clock")) {
+		t.Error("the same frame counts as changed")
+	}
+	if frame(45, 270, "clock").sameContents(frame(45, 270, "dirt")) {
+		t.Error("another item is not noticed")
+	}
+}
+
+// A region file without chunks is damaged, unless the game took them out.
+func TestWiped(t *testing.T) {
+	const at = 1_790_000_000
+	prev := &Slots{}
+	prev.Chunk[3], prev.Time[3] = Hash{1}, at
+	for _, c := range []struct {
+		name    string
+		time    uint32
+		written int64
+		want    bool
+	}{
+		{"header lost", 0, at, true},
+		{"taken out later", at + 9, at + 9, false},
+		{"taken out in the second it was written", at, at, false},
+		{"list damaged later", at, at + 60, true},
+	} {
+		p := filepath.Join(t.TempDir(), "r.0.0.mca")
+		b := make([]byte, 3*4096)
+		binary.BigEndian.PutUint32(b[4096+3*4:], c.time)
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(p, time.Unix(c.written, 0), time.Unix(c.written, 0))
+		f, err := anvil.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := wiped(f, prev); got != c.want {
+			t.Errorf("%s: wiped is %v", c.name, got)
+		}
+		f.Close()
+	}
+}

@@ -109,9 +109,10 @@ func sameContents(a, b nbt.Compound) bool {
 }
 
 type cell struct {
-	pos [3]int
-	raw any
-	be  nbt.Compound
+	pos   [3]int
+	raw   any
+	be    nbt.Compound
+	flows bool // there is water, lava or fire now
 }
 
 // cells lists the blocks in the area where want differs from have. wet are the
@@ -188,7 +189,7 @@ func cells(have, want *world.Chunk, a Area) (out []cell, wet [][3]int, liquid bo
 			if be == nil && hb[p] != nil {
 				be = nbt.Compound{} // has the game empty the container first, instead of dropping what is in it
 			}
-			out = append(out, cell{p, raw, be})
+			out = append(out, cell{p, raw, be, flows(was)})
 		}
 	}
 	return out, wet, liquid, differ
@@ -233,7 +234,13 @@ func (n entity) sameContents(o entity) bool {
 		delete(a, k)
 		delete(b, k)
 	}
-	for _, c := range []nbt.Compound{a, b} { // -90 and 270 degrees are the same
+	for _, c := range []nbt.Compound{a, b} {
+		for k := range c { // the notes of Paper and Spigot, such as the age
+			if strings.HasPrefix(k, "Paper.") || strings.HasPrefix(k, "Spigot.") || strings.HasPrefix(k, "Bukkit.") || strings.HasPrefix(k, "WorldUUID") {
+				delete(c, k)
+			}
+		}
+		// -90 and 270 degrees are the same
 		var turn []any
 		for _, v := range c.Items("Rotation") {
 			if f, ok := nbt.Unwrap(v).(float32); ok {
@@ -561,6 +568,51 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 	}()
 	touched := map[[2]int]bool{}
 	var last *Snapshot
+	// Before 1.20.3 time cannot be stopped, so what still flows is replaced
+	// until it stays away, as long as that helps.
+	flowing := liquid && !log.Frozen
+	for least, idle, round := 0, 0, 0; flowing && idle < 5 && round < 20; round++ {
+		// First everything wet goes, while the walls around it still stand.
+		n := 0
+		var dry []job
+		for _, j := range jobs {
+			d := job{x: j.x, z: j.z, want: j.want, extra: true}
+			for _, k := range j.cs {
+				if k.flows {
+					d.cs = append(d.cs, cell{k.pos, airFor(j.want), nbt.Compound{}, false})
+				}
+			}
+			if n += len(d.cs); len(d.cs) > 0 {
+				dry = append(dry, d)
+			}
+		}
+		if n == 0 {
+			break
+		}
+		if idle++; round == 0 || n < least {
+			least, idle = n, 0
+		}
+		err := p.keepLoaded(a.Dim, dry, held, log)
+		for i := 0; i < len(dry) && err == nil; i++ {
+			err = e.placeJob(p, a.Dim, dry[i])
+			touched[[2]int{dry[i].x, dry[i].z}] = true
+		}
+		time.Sleep(time.Second)
+		var now *Snapshot
+		if err == nil {
+			now, err = e.snapshot(SnapshotOptions{transient: true})
+		}
+		if err == nil && now.stale {
+			err = errors.New(now.Problems[0])
+		}
+		if err == nil {
+			jobs, _, err = e.plan(src, now, a, new(int))
+		}
+		if err != nil {
+			return res, fmt.Errorf("stopped after %d chunks: %w. Restore snapshot %s to undo", len(touched), err, pre.ID)
+		}
+	}
+	least, idle, quiet := 0, 0, false
 	for pass := 1; ; pass++ {
 		// The game also waterlogs blocks from a source next to them, which may be
 		// in another chunk. If that happened, take the water around them away
@@ -604,13 +656,31 @@ func (e *Engine) RestoreLive(src *Snapshot, a Area) (res *Result, err error) {
 			return res, err
 		}
 		last = now
-		if len(jobs) == 0 || pass == 3 {
-			for _, j := range jobs {
-				res.Differ += j.differ
+		rest := 0
+		res.Differ = 0
+		for _, j := range jobs {
+			rest += len(j.cs)
+			res.Differ += j.differ
+		}
+		if !flowing {
+			if len(jobs) == 0 || pass == 3 {
+				break
 			}
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		if len(jobs) == 0 && quiet {
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+		quiet = len(jobs) == 0
+		if idle++; pass == 1 || rest < least {
+			least, idle = rest, 0
+		}
+		if !quiet && idle >= 8 || pass >= 40 {
+			res.Notes = append(res.Notes, fmt.Sprintf("%d blocks still differ because water or lava keeps flowing; if they do not go away by themselves, stop its source and restore again", rest))
+			break
+		}
+		time.Sleep(time.Second) // lava moves every 1.5 seconds
 	}
 	stuck := 0
 	if jobs, _, err = e.plan(src, last, a, &stuck); err != nil {
@@ -671,7 +741,7 @@ func drain(jobs, around []job) (out []job) {
 	for _, j := range jobs {
 		d := job{x: j.x, z: j.z, want: j.want, extra: true}
 		for _, p := range j.wet {
-			d.cs = append(d.cs, cell{p, airFor(j.want), nbt.Compound{}})
+			d.cs = append(d.cs, cell{p, airFor(j.want), nbt.Compound{}, false})
 		}
 		if len(d.cs) > 0 {
 			out = append(out, d)
@@ -680,7 +750,7 @@ func drain(jobs, around []job) (out []job) {
 	for _, j := range around {
 		d := job{x: j.x, z: j.z, want: j.want, extra: true}
 		for _, c := range j.cs {
-			d.cs = append(d.cs, cell{c.pos, airFor(j.want), nbt.Compound{}})
+			d.cs = append(d.cs, cell{c.pos, airFor(j.want), nbt.Compound{}, false})
 		}
 		out = append(out, d)
 	}
@@ -733,7 +803,7 @@ func (e *Engine) waterAround(now *Snapshot, dim string, jobs []job) (out []job, 
 				}
 				if s := out[k].want.Section(p[1] >> 4); s != nil {
 					if raw := s.At(p[1]&15<<8 | p[2]&15<<4 | p[0]&15).Raw; isWaterlogged(raw) {
-						out[k].cs = append(out[k].cs, cell{p, raw, be[[2]int{cx, cz}][p]})
+						out[k].cs = append(out[k].cs, cell{p, raw, be[[2]int{cx, cz}][p], false})
 					}
 				}
 			}

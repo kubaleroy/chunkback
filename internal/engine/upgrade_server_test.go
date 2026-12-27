@@ -34,7 +34,7 @@ func TestServerUpgrade(t *testing.T) {
 	alice := s.join("Alice")
 	s.run("tp Alice 36 170 36", "gamemode creative Alice")
 	s.outfit("Alice")
-	want := s.belongings("Alice")
+	want := s.belongings(e, alice.uuid)
 	s.leave(alice)
 	time.Sleep(2 * time.Second)
 	s.stop()
@@ -99,7 +99,7 @@ func TestServerUpgrade(t *testing.T) {
 		t.Log("inventory: ", *res)
 	}
 	alice = s.join("Alice")
-	t.Log(s.belongings("Alice"), want)
+	t.Log(s.belongings(e, alice.uuid), want)
 	s.run("clear Alice", "tp Alice 0 200 0")
 	s.leave(alice)
 	if _, err := e.RestorePlayer(old, "Alice", false); err == nil {
@@ -109,7 +109,7 @@ func TestServerUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	alice = s.join("Alice")
-	got := s.belongings("Alice")
+	got := s.belongings(e, alice.uuid)
 	s.want("data get entity Alice Pos", "[36.5d")
 	for _, x := range []string{"Slayer", "sharpness", "nether_star", "ender_pearl", "mending"} {
 		if !strings.Contains(got["Inventory"]+got["EnderItems"], x) {
