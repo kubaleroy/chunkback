@@ -563,7 +563,7 @@ func statSoon(p string) (os.FileInfo, error) {
 			return st, err
 		}
 		if _, err2 := os.Lstat(p + "_old"); err2 != nil {
-			return st, err
+			return os.Stat(p) // it may have come back between the two looks
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -830,6 +830,9 @@ func (e *Engine) readFile(pf world.PlainFile, old File, trust bool, wr *store.Wr
 			return old, nil, nil
 		}
 		in, err := share.Open(pf.Path)
+		if os.IsNotExist(err) && try < readTries {
+			continue
+		}
 		if err != nil {
 			return f, nil, err
 		}

@@ -83,6 +83,7 @@ func statLevel(dir string) error {
 			return err
 		}
 		if _, err2 := os.Stat(filepath.Join(dir, "level.dat_old")); err2 != nil {
+			_, err = os.Stat(filepath.Join(dir, "level.dat")) // back between the two looks?
 			return err
 		}
 		time.Sleep(20 * time.Millisecond)
