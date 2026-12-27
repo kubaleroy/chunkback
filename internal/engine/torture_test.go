@@ -355,7 +355,7 @@ func TestNamesOutsideASCII(t *testing.T) {
 	if s := take(t, e, SnapshotOptions{SkipUnchanged: true}); s != nil {
 		t.Error("counted as a change")
 	}
-	if os.WriteFile(filepath.Join(w, "caf\xe9.txt"), []byte("latin"), 0o644) == nil {
+	if runtime.GOOS != "windows" && os.WriteFile(filepath.Join(w, "caf\xe9.txt"), []byte("latin"), 0o644) == nil {
 		s := take(t, e, SnapshotOptions{})
 		if !hasProblem(s, "caf") {
 			t.Errorf("nothing said about a name that cannot be kept: %v", s.Problems)
